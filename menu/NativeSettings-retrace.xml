@@ -1,16 +1,16 @@
-<!-- Section a placer dans un <tab> de NativeSettings.xml : options de Trajet dans Parametres > Mods. -->
-<section label="Trajet">
-  <row label="Trajet sur la carte" help="Sur la carte, Y (ou T) affiche le chemin parcouru, le lit ou le met en pause, et le masque à la fin de la lecture ; maintenir Y accélère la lecture, ou masque le trajet le reste du temps. Non retire tout de la carte, sans arrêter l'enregistrement. Mod TrajetCarte.asi."
+<!-- Section a placer dans un <tab> de NativeSettings.xml : options de Retrace dans Parametres > Mods. -->
+<section label="Retrace">
+  <row label="Trajet sur la carte" help="Sur la carte, Y (ou T) affiche le chemin parcouru, le lit ou le met en pause, et le masque à la fin de la lecture ; maintenir Y accélère la lecture, ou masque le trajet le reste du temps. Non retire tout de la carte, sans arrêter l'enregistrement. Mod RetraceMap.asi."
        mode="restart" file="mods" key="trajet_trace" kind="toggle" default="1">
     <choice value="0" label="Non" />
     <choice value="1" label="Oui" />
   </row>
-  <row label="Lecture automatique" help="Oui : la lecture démarre dès que le trajet est affiché. Non : le trajet s'affiche en entier, et Y lance la lecture. Mod TrajetCarte.asi."
+  <row label="Lecture automatique" help="Oui : la lecture démarre dès que le trajet est affiché. Non : le trajet s'affiche en entier, et Y lance la lecture. Mod RetraceMap.asi."
        mode="restart" file="mods" key="trajet_animation" kind="toggle" default="0">
     <choice value="0" label="Non" />
     <choice value="1" label="Oui" />
   </row>
-  <row label="Vitesse de lecture" help="Vitesse de départ. Automatique fait tenir tout le trajet en 45 secondes au plus. Sur la carte, maintenir Y pendant la lecture va quatre fois plus vite. Mod TrajetCarte.asi."
+  <row label="Vitesse de lecture" help="Vitesse de départ. Automatique fait tenir tout le trajet en 45 secondes au plus. Sur la carte, maintenir Y pendant la lecture va quatre fois plus vite. Mod RetraceMap.asi."
        mode="restart" file="mods" key="trajet_vitesse" kind="slider" default="0">
     <choice value="0" label="Automatique" />
     <choice value="1" label="Temps réel" />

@@ -1,9 +1,9 @@
-//! Loads the built TrajetCarte.dll as VISE does and runs it with a fake VISE.
+//! Loads the built RetraceMap.dll as VISE does and runs it with a fake VISE.
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
-use TrajetCarte::*;
+use RetraceMap::*;
 
 static LOGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static TICK: Mutex<Option<TickFn>> = Mutex::new(None);
@@ -64,7 +64,7 @@ unsafe extern "C" fn measure(_: *mut c_void, _: StrView, _: f32, _: i32, _: *mut
 #[test]
 fn vise_loads_it_runs_it_and_unloads_it() {
     let folder: PathBuf = std::env::current_exe().unwrap().parent().unwrap().into();
-    let dll = folder.join("TrajetCarte.dll");
+    let dll = folder.join("RetraceMap.dll");
     let wide: Vec<u16> = dll.to_str().unwrap().encode_utf16().chain([0]).collect();
     let mut table = [0_usize; 24];
     table[0] = size_of_val(&table) | 1 << 32 | 10 << 48;
@@ -87,7 +87,7 @@ fn vise_loads_it_runs_it_and_unloads_it() {
         let mut info: PluginInfo = std::mem::zeroed();
         assert_eq!(init(host, &mut info), 0);
         let name = std::slice::from_raw_parts(info.name.data, info.name.len);
-        assert_eq!((name, info.size), (&b"TrajetCarte"[..], 56));
+        assert_eq!((name, info.size), (&b"RetraceMap"[..], 56));
 
         let tick = TICK.lock().unwrap().unwrap();
         for _ in 0..60 {

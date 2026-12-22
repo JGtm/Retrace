@@ -269,7 +269,7 @@ impl TrackFile {
 }
 
 impl TrackFile {
-    /// Where the copy of a version 1 file is kept: `Trajet.v1.trk` beside `Trajet.trk`.
+    /// Where the copy of a version 1 file is kept: `Retrace.v1.trk` beside `Retrace.trk`.
     pub fn version_1_copy(&self) -> PathBuf {
         self.path.with_extension("v1.trk")
     }
@@ -410,9 +410,9 @@ mod tests {
 
     #[test]
     fn the_file_grows_and_refuses_another_format() {
-        let dir = std::env::temp_dir().join(format!("trajet-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("retrace-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("Trajet.trk");
+        let path = dir.join("Retrace.trk");
         let _ = std::fs::remove_file(&path);
         let mut enc = Encoder::default();
         let mut file = TrackFile::new(path.clone());
@@ -436,9 +436,9 @@ mod tests {
 
     #[test]
     fn a_version_1_file_is_converted_once_and_its_copy_kept() {
-        let dir = std::env::temp_dir().join(format!("trajet-test-v1-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("retrace-test-v1-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("Trajet.trk");
+        let path = dir.join("Retrace.trk");
         let mut old = version_1_file(&[point(1.0, 1.0, 0, BREAK), point(2.0, 1.0, 500, 0)]);
         old.extend_from_slice(&[9; 5]); // a point the game did not finish writing
         std::fs::write(&path, &old).unwrap();

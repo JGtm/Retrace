@@ -1,4 +1,4 @@
-# Trajet
+# Retrace
 
 Le chemin parcouru dans GTA VI (mode histoire), dessiné sur la carte du jeu et relu à la demande, comme le
 « Hero's Path » de Zelda.
@@ -26,8 +26,8 @@ Une téléportation montre des anneaux au départ et à l'arrivée ; une mort es
 
 | Dossier | Fichier installé | Rôle |
 |---|---|---|
-| `enregistreur/` | `mods\Trajet.asi` (ViceHook) | Écrit le chemin dans `mods\Trajet.trk` toutes les 10 secondes, et à chaque coupure |
-| `carte/` | `plugins\TrajetCarte.asi` (VISE) | Dessine et anime ce chemin sur la carte |
+| `enregistreur/` | `mods\Retrace.asi` (ViceHook) | Écrit le chemin dans `mods\Retrace.trk` toutes les 10 secondes, et à chaque coupure |
+| `carte/` | `plugins\RetraceMap.asi` (VISE) | Dessine et anime ce chemin sur la carte |
 | `commun/` | | Code partagé : appels au jeu, lecture des réglages |
 | `verif/` | | Test de chargement de l'enregistreur, à lancer avant une installation |
 | `menu/` | | Options à ajouter au menu Paramètres > Mods et à `ReglagesMods.ini` |
@@ -48,14 +48,18 @@ cargo build --release
 
 Puis, jeu fermé :
 
-1. Copier `target\release\trajet.dll` dans `mods` sous le nom `Trajet.asi`.
-2. Copier `target\release\TrajetCarte.dll` dans `plugins` sous le nom `TrajetCarte.asi`.
-3. Ajouter le contenu de `menu\ReglagesMods-trajet.ini` à `mods\ReglagesMods.ini`.
-4. Pour les options dans le menu du jeu, ajouter `menu\NativeSettings-trajet.xml` à `mods\NativeSettings.xml`.
+1. Copier `target\release\retrace.dll` dans `mods` sous le nom `Retrace.asi`.
+2. Copier `target\release\RetraceMap.dll` dans `plugins` sous le nom `RetraceMap.asi`.
+3. Ajouter le contenu de `menu\ReglagesMods-retrace.ini` à `mods\ReglagesMods.ini`.
+4. Pour les options dans le menu du jeu, ajouter `menu\NativeSettings-retrace.xml` à `mods\NativeSettings.xml`.
+5. Dans `vise.ini`, ajouter `overlay_init_delay_ms = 0`. Sans cette ligne, VISE prépare les lettres du jeu avant son module de
+   dessin et l'aide s'affiche avec la police de VISE. Si le jeu se bloque au lancement, la retirer.
 
-Journaux : lignes `[Trajet]` de `mods\ViceHook.log` et `[TrajetCarte]` de `vise.log`.
+Journaux : lignes `[Retrace]` de `mods\ViceHook.log` et `[RetraceMap]` de `vise.log`.
 
 ## Options
+
+Les réglages gardent leur premier nom, `trajet_`, pour ne pas perdre les choix déjà faits.
 
 | Réglage | Valeur de départ | Effet |
 |---|---|---|

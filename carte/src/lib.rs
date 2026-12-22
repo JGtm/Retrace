@@ -1,5 +1,5 @@
-//! TrajetCarte: shows the track recorded by Trajet on the pause menu's map,
-//! and replays it, on demand. A VISE extension (plugins\TrajetCarte.asi).
+//! RetraceMap: shows the track recorded by Retrace on the pause menu's map,
+//! and replays it, on demand. A VISE extension (plugins\RetraceMap.asi).
 //!
 //! On the map, with Y (or the T key): show the track, then play or pause;
 //! after the end, hide it. Held during the replay: faster. Held while it stands still: hide it.
@@ -10,7 +10,7 @@
 //! - trajet_vitesse: how many times faster than in the game, 0 to fit the
 //!   whole track in 45 seconds.
 
-// VISE shows the file's name: TrajetCarte.asi.
+// VISE shows the file's name: RetraceMap.asi.
 #![allow(non_snake_case)]
 
 pub mod affichage;
@@ -21,7 +21,7 @@ pub mod jeu;
 pub mod lecteur;
 pub mod lecture;
 pub mod voile;
-/// The file format, shared with the recorder. Not taken from the `trajet`
+/// The file format, shared with the recorder. Not taken from the `retrace`
 /// crate: that one brings a DllMain of its own, for ViceHook.
 #[path = "../../enregistreur/src/track.rs"]
 #[allow(dead_code)]
@@ -189,7 +189,7 @@ fn host_fn<T: Copy>(off: usize) -> Option<(T, *mut c_void)> {
 fn log(level: i32, text: &str) {
     if let Some((f, ctx)) = host_fn::<LogFn>(OFF_LOG) {
         // SAFETY: VISE copies the text during the call.
-        unsafe { f(ctx, level, view(&format!("[TrajetCarte] {text}"))) };
+        unsafe { f(ctx, level, view(&format!("[RetraceMap] {text}"))) };
     }
 }
 
@@ -441,7 +441,7 @@ pub unsafe extern "C" fn vise_plugin_init(host: *const HostHeader, info: *mut Pl
             size: size_of::<PluginInfo>() as u32,
             abi_major: 1,
             abi_minor: 8,
-            name: view("TrajetCarte"),
+            name: view("RetraceMap"),
             version: view(env!("CARGO_PKG_VERSION")),
             author: view("local"),
         };

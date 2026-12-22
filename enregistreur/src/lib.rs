@@ -1,6 +1,6 @@
-//! Trajet: records where the player goes, to draw the way travelled on a map.
+//! Retrace: records where the player goes, to draw the way travelled on a map.
 //!
-//! The track goes to mods\Trajet.trk (see `track`). A point is kept when the
+//! The track goes to mods\Retrace.trk (see `track`). A point is kept when the
 //! path bends, not when time passes (see `recorder`), so a fast car or a
 //! plane leaves a line as true as a walk.
 //!
@@ -44,7 +44,7 @@ const REMOVE_BLIP: u64 = 0xB8555AB50D3C3625; // [corroborated]
 /// project's notes, docs/re-deep/blips-and-cash-1.0.2.1.md.
 const BLIP_STYLE_OBJECTIVE: u64 = 0x1857A152;
 
-const TRACK_FILE: &str = "Trajet.trk";
+const TRACK_FILE: &str = "Retrace.trk";
 /// The position is read this often, in ms.
 const READ_EVERY: u64 = 50;
 /// The way of moving is looked up this often, in ms.
@@ -357,7 +357,7 @@ extern "C" fn script_main() {
     });
 }
 
-commun::plugin!("Trajet", script_main);
+commun::plugin!("Retrace", script_main);
 
 #[cfg(test)]
 mod tests {
@@ -384,7 +384,7 @@ mod tests {
 
     #[test]
     fn stopping_after_an_error_writes_the_track_up_to_the_player() {
-        let dir = std::env::temp_dir().join(format!("trajet-stop-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("retrace-stop-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(TRACK_FILE);
         let _ = std::fs::remove_file(&path);

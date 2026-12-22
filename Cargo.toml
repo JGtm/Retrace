@@ -1,4 +1,4 @@
-# Trajet : l'enregistreur (mod ViceHook) et la carte (extension VISE).
+# Retrace : l'enregistreur (mod ViceHook) et la carte (extension VISE).
 [workspace]
 resolver = "3"
 members = ["commun", "enregistreur", "carte", "verif/faux-vicehook", "verif/verif-chargement", "verif/mod-en-erreur"]

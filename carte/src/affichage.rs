@@ -131,11 +131,11 @@ pub struct Display {
 }
 
 impl Display {
-    /// `mods` is the folder of ReglagesMods.ini and Trajet.trk.
+    /// `mods` is the folder of ReglagesMods.ini and Retrace.trk.
     pub fn new(mods: PathBuf) -> Self {
         Self {
             settings_file: mods.join(commun::SETTINGS_FILE),
-            track_file: mods.join("Trajet.trk"),
+            track_file: mods.join("Retrace.trk"),
             reglages: Reglages::default(),
             size: Size::default(),
             delay: Delay::default(),
@@ -267,7 +267,7 @@ impl Display {
             replay.length(),
             replay.speed,
             replay.jumps(),
-            stored.err().map(|e| format!(", Trajet.trk illisible : {e}")).unwrap_or_default()
+            stored.err().map(|e| format!(", Retrace.trk illisible : {e}")).unwrap_or_default()
         );
         self.shown = Some((spots, Player::new(replay, settings.animation)));
         line
@@ -304,7 +304,7 @@ mod tests {
 
     impl Folder {
         fn new(name: &str, ini: &str, xs: &[(f32, u64)]) -> Self {
-            let dir = std::env::temp_dir().join(format!("trajet-carte-{}-{name}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("retrace-carte-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("ReglagesMods.ini"), ini).unwrap();
@@ -314,7 +314,7 @@ mod tests {
                 let flags = if i == 0 { BREAK } else { 0 };
                 bytes.extend(e.encode(&Point { x, y: 0.0, z: Some(0.0), t, mode: Mode::Foot, flags }));
             }
-            TrackFile::new(dir.join("Trajet.trk")).append(&bytes).unwrap();
+            TrackFile::new(dir.join("Retrace.trk")).append(&bytes).unwrap();
             Self(dir)
         }
     }
