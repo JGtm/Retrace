@@ -1,0 +1,13 @@
+[package]
+name = "mod-en-erreur"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A mod that fails on purpose, for verif-chargement only: never install it.
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+commun = { path = "../../commun" }

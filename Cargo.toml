@@ -1,0 +1,21 @@
+# Trajet : l'enregistreur (mod ViceHook) et la carte (extension VISE).
+[workspace]
+resolver = "3"
+members = ["commun", "enregistreur", "carte", "verif/faux-vicehook", "verif/verif-chargement", "verif/mod-en-erreur"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemServices",
+] }
+
+[profile.release]
+# unwind, not abort: commun::run catches a mod's internal error, stops
+# that mod alone and keeps the game running.
+panic = "unwind"

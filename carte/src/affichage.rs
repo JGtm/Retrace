@@ -1,0 +1,450 @@
+//! What happens on the map from one frame to the next: the track is read when
+//! the player asks for it, then drawn and replayed. A map opens without it.
+
+use crate::barre::{self, Shown};
+use crate::cadrage::{self, Delay, Map, Memory, Size};
+use crate::dessin::{Canvas, STEP, Scene, next_step};
+use crate::lecteur::{Button, Player, Press};
+use crate::lecture::{Replay, Spot, dist, spots};
+use crate::track::{self, BREAK, Mode, Point};
+use commun::reglages::Reglages;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+
+/// An open map whose view could not be read for this long, in seconds, counts
+/// as closed. Less does not hide the track.
+const CLOSED_AFTER: f64 = 1.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    /// The track can be shown on the map.
+    pub line: bool,
+    /// Plays as soon as it is shown.
+    pub animation: bool,
+    /// Times faster than in the game; None fits the whole track in 45 seconds.
+    pub speed: Option<f64>,
+    /// The recorder is on: what it has not written yet is added to the line.
+    pub recording: bool,
+}
+
+impl Settings {
+    pub fn read(r: &Reglages) -> Self {
+        let speed = r.number("trajet_vitesse", 0.0, 0.0, 1000.0);
+        Self {
+            line: r.bool("trajet_trace", true),
+            animation: r.bool("trajet_animation", false),
+            speed: (speed > 0.0).then_some(f64::from(speed)),
+            recording: r.bool("trajet_actif", true),
+        }
+    }
+}
+
+/// The last positions of the player. The recorder writes every 10 seconds
+/// and only when the path bends: without this the line would stop short.
+#[derive(Default)]
+pub struct Tail(VecDeque<([f32; 3], u64)>);
+
+const TAIL_KEPT: usize = 2000;
+/// Between two positions a quarter of a second apart, more is a jump, in metres.
+const TAIL_JUMP: f32 = 150.0;
+/// How far the end of the file may be from the position it was made of.
+const TAIL_MATCH: f32 = 100.0;
+/// The last point of the file is at most this much older than its last
+/// writing: 10 seconds between two writings, and the time to see a bend.
+const TAIL_WRITTEN: u64 = 20_000;
+
+impl Tail {
+    pub fn push(&mut self, at: [f32; 3], now_ms: u64) {
+        if !at.iter().all(|v| v.is_finite()) || self.0.back().is_some_and(|(last, _)| dist(*last, at) < 1.0) {
+            return;
+        }
+        self.0.push_back((at, now_ms));
+        while self.0.len() > TAIL_KEPT {
+            self.0.pop_front();
+        }
+    }
+
+    /// The points that come after those of the file. `last` is its last
+    /// point and `written` when it was last written, None before this launch.
+    fn after(&self, last: Option<&Point>, written: Option<u64>) -> Vec<Point> {
+        let near = |l: &Point, at: [f32; 3]| dist([l.x, l.y, l.z.unwrap_or(at[2])], at);
+        // Only around the last writing: the player may have come back there since.
+        let same = last.zip(written).and_then(|(l, written)| {
+            let from = self.0.partition_point(|p| p.1 <= written.saturating_sub(TAIL_WRITTEN)).saturating_sub(1);
+            let to = self.0.partition_point(|p| p.1 <= written);
+            let gaps = (from..to).map(|i| (i, near(l, self.0[i].0)));
+            gaps.min_by(|a, b| a.1.total_cmp(&b.1)).filter(|g| g.1 <= TAIL_MATCH).map(|g| g.0)
+        });
+        let from = same.map_or(0, |i| i + 1);
+        let start = self.0.get(from.saturating_sub(1)).map_or(0, |p| p.1);
+        let mut before = same.map(|i| self.0[i].0);
+        let base = last.map_or(0, |l| l.t);
+        self.0
+            .iter()
+            .skip(from)
+            .map(|&(at, t)| {
+                let linked = before.is_some_and(|b| dist(b, at) <= TAIL_JUMP);
+                before = Some(at);
+                let flags = if linked { 0 } else { BREAK };
+                Point { x: at[0], y: at[1], z: Some(at[2]), t: base + t.saturating_sub(start), mode: Mode::Foot, flags }
+            })
+            .collect()
+    }
+}
+
+/// What the map cost, for the journal.
+#[derive(Default)]
+struct Cost {
+    frames: u32,
+    total: f64,
+    worst: f64,
+    segments: usize,
+}
+
+pub struct Display {
+    settings_file: PathBuf,
+    track_file: PathBuf,
+    reglages: Reglages,
+    size: Size,
+    delay: Delay,
+    known: bool,
+    warned: bool,
+    /// When the map was last seen, while it is open.
+    seen: Option<f64>,
+    button: Button,
+    /// The track, while it is shown.
+    shown: Option<(Vec<Spot>, Player)>,
+    /// See `next_step`.
+    step: f32,
+    cost: Cost,
+}
+
+impl Display {
+    /// `mods` is the folder of ReglagesMods.ini and Trajet.trk.
+    pub fn new(mods: PathBuf) -> Self {
+        Self {
+            settings_file: mods.join(commun::SETTINGS_FILE),
+            track_file: mods.join("Trajet.trk"),
+            reglages: Reglages::default(),
+            size: Size::default(),
+            delay: Delay::default(),
+            known: false,
+            warned: false,
+            seen: None,
+            button: Button::default(),
+            shown: None,
+            step: STEP,
+            cost: Cost::default(),
+        }
+    }
+
+    /// One frame at `now` seconds. `button` says whether the button is
+    /// down and how to draw it; it is called while the map is open. `tail` gives the positions
+    /// not written yet; it is called when the track is shown. Returns a line
+    /// for the journal.
+    pub fn frame(
+        &mut self,
+        mem: &dyn Memory,
+        now: f64,
+        screen: [f32; 2],
+        canvas: &mut dyn Canvas,
+        button: &dyn Fn() -> (bool, Shown),
+        tail: impl FnOnce(&dyn Fn(&Tail) -> Vec<Point>) -> Vec<Point>,
+    ) -> Option<String> {
+        self.reglages.refresh(&self.settings_file, (now * 1000.0) as u64);
+        let settings = Settings::read(&self.reglages);
+        if !settings.line {
+            return self.close();
+        }
+        if !self.known {
+            self.known = cadrage::known_version(mem);
+            if !self.known {
+                let first = !std::mem::replace(&mut self.warned, true);
+                return first.then(|| "version du jeu inconnue, rien n'est trace".to_owned());
+            }
+        }
+        let seen = match cadrage::read(mem) {
+            Map::Closed => return self.close(),
+            Map::Open(mut view) => self.size.apply(&mut view, screen).then_some(view),
+            Map::Unread => None,
+        };
+        let Some(view) = seen else {
+            let closed = self.seen.is_some_and(|seen| now - seen > CLOSED_AFTER);
+            return if closed { self.close() } else { None };
+        };
+        let mut line = None;
+        if self.seen.is_none_or(|seen| now - seen > CLOSED_AFTER) {
+            self.close();
+            line = Some("carte ouverte".to_owned());
+        }
+        let dt = now - self.seen.replace(now).unwrap_or(now);
+        self.delay.push(now, view);
+        let (down, shown) = button();
+        let press = self.button.update(down, now);
+        match (&mut self.shown, press) {
+            (None, Press::Short) => line = Some(self.show(settings, now, view.centre[2], tail)),
+            (Some(_), Press::Long) => {
+                self.shown = None;
+                line = Some("trajet masque".to_owned());
+            }
+            (Some((_, player)), _) => {
+                player.advance(dt);
+                if press == Press::Short {
+                    player.play_or_pause();
+                    line = Some(if player.playing { "lecture" } else { "pause" }.to_owned());
+                } else if press == Press::Double {
+                    player.next_speed();
+                    line = Some(format!("vitesse x{:.1}", player.speed()));
+                }
+            }
+            _ => {}
+        }
+        let view = self.delay.view(now)?;
+        let Some((spots, player)) = &self.shown else {
+            barre::hint(canvas, screen, shown);
+            return line;
+        };
+        let segments = Scene { view, screen, step: self.step, canvas }.replay(spots, &player.replay, player.at);
+        barre::bar(canvas, screen, player, shown);
+        self.step = next_step(self.step, segments);
+        self.cost.segments = self.cost.segments.max(segments);
+        line
+    }
+
+    /// How long the last frame took, in seconds.
+    pub fn took(&mut self, seconds: f64) {
+        if self.seen.is_some() {
+            self.cost.frames += 1;
+            self.cost.total += seconds;
+            self.cost.worst = self.cost.worst.max(seconds);
+        }
+    }
+
+    fn show(
+        &mut self,
+        settings: Settings,
+        now: f64,
+        height: f32,
+        tail: impl FnOnce(&dyn Fn(&Tail) -> Vec<Point>) -> Vec<Point>,
+    ) -> String {
+        let stored = std::fs::read(&self.track_file);
+        let mut points = stored.as_deref().ok().and_then(track::decode).unwrap_or_default();
+        let written = points.len();
+        if settings.recording {
+            let age = std::fs::metadata(&self.track_file).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok());
+            let written = age.and_then(|age| ((now * 1000.0) as u64).checked_sub(age.as_millis() as u64));
+            points.extend(tail(&|t| t.after(points.last(), written)));
+        }
+        let spots = spots(&points, height);
+        let replay = Replay::new(&spots, settings.speed);
+        let line = format!(
+            "trajet affiche : {written} points enregistres et {} recents, lecture de {:.1} s, vitesse x{:.1}, {} sauts{}",
+            points.len() - written,
+            replay.length(),
+            replay.speed,
+            replay.jumps(),
+            stored.err().map(|e| format!(", Trajet.trk illisible : {e}")).unwrap_or_default()
+        );
+        self.shown = Some((spots, Player::new(replay, settings.animation)));
+        line
+    }
+
+    fn close(&mut self) -> Option<String> {
+        self.seen.take()?;
+        self.delay.clear();
+        self.shown = None;
+        self.button = Button::default();
+        let c = std::mem::take(&mut self.cost);
+        Some(format!(
+            "carte fermee : {} images, {:.2} ms en moyenne, {:.2} ms au pire, {} segments au plus",
+            c.frames,
+            c.total * 1000.0 / f64::from(c.frames.max(1)),
+            c.worst * 1000.0,
+            c.segments
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cadrage::tests::Fake;
+    use crate::dessin::tests::Sheet;
+    use crate::dessin::{BRIGHT, FADED};
+    use crate::track::{Encoder, TrackFile};
+
+    const SCREEN: [f32; 2] = [1920.0, 1200.0];
+
+    /// A folder of its own, removed at the end.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str, ini: &str, xs: &[(f32, u64)]) -> Self {
+            let dir = std::env::temp_dir().join(format!("trajet-carte-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("ReglagesMods.ini"), ini).unwrap();
+            let mut e = Encoder::default();
+            let mut bytes = Vec::new();
+            for (i, &(x, t)) in xs.iter().enumerate() {
+                let flags = if i == 0 { BREAK } else { 0 };
+                bytes.extend(e.encode(&Point { x, y: 0.0, z: Some(0.0), t, mode: Mode::Foot, flags }));
+            }
+            TrackFile::new(dir.join("Trajet.trk")).append(&bytes).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn game() -> Fake {
+        Fake::game(SCREEN, [0.0; 3], 1.0)
+    }
+
+    fn press(d: &mut Display, g: &Fake, now: f64, tail: &Tail, down: bool) -> (Sheet, Option<String>) {
+        let mut sheet = Sheet::default();
+        let line = d.frame(g, now, SCREEN, &mut sheet, &|| (down, Shown::PadY), |f| f(tail));
+        (sheet, line)
+    }
+
+    fn frame(d: &mut Display, g: &Fake, now: f64, tail: &Tail) -> (Sheet, Option<String>) {
+        press(d, g, now, tail, false)
+    }
+
+    /// A short press that ends at `now`; the one before must be further than a double press.
+    fn tap(d: &mut Display, g: &Fake, now: f64, tail: &Tail) -> (Sheet, Option<String>) {
+        frame(d, g, now - 0.2, tail);
+        press(d, g, now - 0.1, tail, true);
+        frame(d, g, now, tail)
+    }
+
+    /// The segments of the track.
+    fn track(sheet: &Sheet, colour: crate::dessin::Colour) -> Vec<([f32; 2], [f32; 2])> {
+        sheet.of(colour).into_iter().filter(|l| l.0[1] == 600.0).collect()
+    }
+
+    #[test]
+    fn the_options_are_read_and_nothing_plays_by_itself_by_default() {
+        let on = Settings { line: true, animation: false, speed: None, recording: true };
+        assert_eq!(Settings::read(&Reglages::default()), on);
+        let r = Reglages::from_text("trajet_trace = 0\ntrajet_animation = 1\ntrajet_vitesse = 20\ntrajet_actif = 0\n");
+        assert_eq!(Settings::read(&r), Settings { line: false, animation: true, speed: Some(20.0), recording: false });
+    }
+
+    #[test]
+    fn the_map_opens_without_the_track_and_the_button_shows_it_plays_it_pauses_it_and_hides_it() {
+        let f = Folder::new("replay", "trajet_vitesse = 1\n", &[(0.0, 0), (100.0, 10_000), (300.0, 20_000)]);
+        let (g, none) = (game(), Tail::default());
+        let mut d = Display::new(f.0.clone());
+        // Y still down from before the map opened: no press.
+        assert_eq!(press(&mut d, &g, 99.0, &none, true).1.unwrap(), "carte ouverte");
+        let (sheet, line) = frame(&mut d, &g, 99.1, &none);
+        assert!(line.is_none() && track(&sheet, BRIGHT).is_empty());
+        assert!(sheet.words("TRAJET") > 0 && sheet.rects.is_empty());
+        // Shown whole, and it stays so.
+        let (sheet, line) = tap(&mut d, &g, 100.0, &none);
+        assert!(line.unwrap().contains("3 points enregistres et 0 recents, lecture de 20.0 s, vitesse x1.0, 0 sauts"));
+        assert_eq!((track(&sheet, BRIGHT).len(), sheet.words("TRAJET ENTIER")), (2, 1));
+        assert_eq!(track(&frame(&mut d, &g, 100.8, &none).0, BRIGHT).len(), 2);
+        // Played from the start; the view is missing for one frame.
+        assert_eq!(tap(&mut d, &g, 101.0, &none).1.unwrap(), "lecture");
+        g.show(false);
+        assert!(frame(&mut d, &g, 101.5, &none).0.lines.is_empty());
+        g.show(true);
+        for i in 1..=5 {
+            frame(&mut d, &g, 101.0 + f64::from(i), &none);
+        }
+        let (sheet, line) = tap(&mut d, &g, 106.3, &none);
+        assert_eq!(line.unwrap(), "pause");
+        let done = track(&sheet, FADED);
+        assert_eq!((done.len(), done[0].1[0].round()), (1, 1013.0), "5.3 s at 10 m/s");
+        // Paused: it does not move. Then twice as fast.
+        assert_eq!(track(&frame(&mut d, &g, 107.0, &none).0, FADED), done);
+        tap(&mut d, &g, 107.5, &none);
+        assert_eq!(tap(&mut d, &g, 107.8, &none).1.unwrap(), "vitesse x2.0");
+        assert_eq!(track(&frame(&mut d, &g, 108.0, &none).0, FADED), done, "still paused, at the same place");
+        tap(&mut d, &g, 108.5, &none);
+        assert_eq!(track(&frame(&mut d, &g, 109.5, &none).0, FADED)[0].1[0].round(), 1033.0);
+        // Y held: hidden, once.
+        frame(&mut d, &g, 109.7, &none);
+        press(&mut d, &g, 109.8, &none, true);
+        let (sheet, line) = press(&mut d, &g, 110.3, &none, true);
+        assert_eq!(line.unwrap(), "trajet masque");
+        assert!(track(&sheet, BRIGHT).is_empty());
+        press(&mut d, &g, 110.9, &none, true);
+        assert!(frame(&mut d, &g, 111.0, &none).1.is_none() && d.shown.is_none());
+    }
+
+    #[test]
+    fn a_map_closed_with_the_track_opens_again_without_it() {
+        let f = Folder::new("again", "trajet_animation = 1\n", &[(0.0, 0), (100.0, 10_000)]);
+        let (g, none) = (game(), Tail::default());
+        let mut d = Display::new(f.0.clone());
+        frame(&mut d, &g, 1.0, &none);
+        let (sheet, _) = tap(&mut d, &g, 1.5, &none);
+        assert_eq!(sheet.words("LECTURE"), 1, "the option plays at once");
+        g.open(false);
+        assert!(frame(&mut d, &g, 1.6, &none).1.unwrap().starts_with("carte fermee"));
+        g.open(true);
+        let (sheet, line) = frame(&mut d, &g, 1.8, &none);
+        assert_eq!(line.unwrap(), "carte ouverte");
+        assert!(track(&sheet, BRIGHT).is_empty() && sheet.rects.is_empty());
+    }
+
+    #[test]
+    fn turned_off_in_the_settings_not_even_the_hint_is_drawn() {
+        let f = Folder::new("hidden", "trajet_trace = 0\n", &[(0.0, 0), (100.0, 10_000)]);
+        let mut d = Display::new(f.0.clone());
+        let (sheet, line) = tap(&mut d, &game(), 1.0, &Tail::default());
+        assert!(sheet.lines.is_empty() && sheet.texts.is_empty() && line.is_none());
+        std::fs::write(f.0.join("ReglagesMods.ini"), "trajet_trace = 1\n; plus long\n").unwrap();
+        frame(&mut d, &game(), 3.5, &Tail::default());
+        assert_eq!(track(&tap(&mut d, &game(), 4.0, &Tail::default()).0, BRIGHT).len(), 1);
+        std::fs::write(f.0.join("ReglagesMods.ini"), "trajet_trace = 0\n").unwrap();
+        let (sheet, line) = frame(&mut d, &game(), 6.5, &Tail::default());
+        assert!(sheet.lines.is_empty() && line.unwrap().starts_with("carte fermee"));
+    }
+
+    #[test]
+    fn another_version_of_the_game_draws_nothing_and_says_so_once() {
+        let f = Folder::new("version", "", &[(0.0, 0), (100.0, 1)]);
+        let mut d = Display::new(f.0.clone());
+        let g = Fake::default();
+        assert!(frame(&mut d, &g, 1.0, &Tail::default()).1.unwrap().contains("version du jeu inconnue"));
+        let (sheet, line) = frame(&mut d, &g, 2.0, &Tail::default());
+        assert!(line.is_none() && sheet.lines.is_empty());
+    }
+
+    #[test]
+    fn the_line_goes_on_to_the_player_and_a_jump_is_not_joined() {
+        let mut tail = Tail::default();
+        for (i, x) in [0.0, 0.5, 40.0, 100.0, 140.0, 180.0, 900.0, 940.0].into_iter().enumerate() {
+            tail.push([x, 0.0, 0.0], i as u64 * 250);
+        }
+        assert_eq!(tail.0.len(), 7, "standing still adds nothing");
+        let last = Point { x: 101.0, y: 0.0, z: None, t: 5_000, mode: Mode::Foot, flags: 0 };
+        let more: Vec<(f32, u64, u8)> = tail.after(Some(&last), Some(750)).iter().map(|p| (p.x, p.t, p.flags)).collect();
+        assert_eq!(more, [(140.0, 5_250, 0), (180.0, 5_500, 0), (900.0, 5_750, BREAK), (940.0, 6_000, 0)]);
+        // The file ends far from here: the recent part stands on its own.
+        let far = Point { x: -5000.0, ..last };
+        assert_eq!(tail.after(Some(&far), Some(750))[0].flags, BREAK);
+        assert_eq!(tail.after(Some(&far), Some(750)).len(), 7);
+        assert!(Tail::default().after(Some(&last), Some(750)).is_empty());
+        // Written before this launch: nothing recent is in the file.
+        assert_eq!(tail.after(Some(&last), None).len(), 7);
+        // There and back since the last writing: both ways are kept.
+        let mut back = Tail::default();
+        for (i, x) in [0.0, 100.0, 600.0, 1100.0, 600.0, 101.0, 50.0].into_iter().enumerate() {
+            back.push([x, 0.0, 0.0], 30_000 + i as u64 * 4_000);
+        }
+        assert_eq!(back.after(Some(&last), Some(36_000)).len(), 5);
+        let f = Folder::new("tail", "", &[(0.0, 0), (100.0, 10_000)]);
+        let (sheet, line) = tap(&mut Display::new(f.0.clone()), &game(), 1.0, &tail);
+        assert!(line.unwrap().contains("2 points enregistres et 4 recents"));
+        assert_eq!(track(&sheet, BRIGHT).last().unwrap().1, [1900.0, 600.0]);
+    }
+}

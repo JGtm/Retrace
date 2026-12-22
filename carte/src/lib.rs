@@ -1,0 +1,504 @@
+//! TrajetCarte: shows the track recorded by Trajet on the pause menu's map,
+//! and replays it, on demand. A VISE extension (plugins\TrajetCarte.asi).
+//!
+//! On the map, with Y (or the T key): show the track, then play or pause.
+//! Twice quickly: next speed. Long press: hide it.
+//!
+//! Settings in ReglagesMods.ini, also in the game's Settings, Mods tab:
+//! - trajet_trace: 0 turns all this off;
+//! - trajet_animation: 1 plays as soon as the track is shown;
+//! - trajet_vitesse: how many times faster than in the game, 0 to fit the
+//!   whole track in 45 seconds.
+
+// VISE shows the file's name: TrajetCarte.asi.
+#![allow(non_snake_case)]
+
+pub mod affichage;
+pub mod barre;
+pub mod cadrage;
+pub mod dessin;
+pub mod jeu;
+pub mod lecteur;
+pub mod lecture;
+/// The file format, shared with the recorder. Not taken from the `trajet`
+/// crate: that one brings a DllMain of its own, for ViceHook.
+#[path = "../../enregistreur/src/track.rs"]
+#[allow(dead_code)]
+pub mod track;
+
+use affichage::{Display, Tail};
+use barre::{Atlas, Shown};
+use cadrage::Memory;
+use dessin::{Canvas, Colour};
+use jeu::{Answer, Painter};
+use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
+
+const OK: i32 = 0;
+const ERR_INVALID_ARG: i32 = 1;
+const ERR_ABI_MISMATCH: i32 = 2;
+const LOG_INFO: i32 = 2;
+const LOG_ERROR: i32 = 4;
+
+// Places in VISE's function table (sdk/include/vise.h, ABI 1.8 and later).
+const OFF_LOG: usize = 16;
+const OFF_REGISTER_TICK: usize = 24;
+const OFF_UNREGISTER_TICK: usize = 32;
+const OFF_INVOKE_NATIVE: usize = 64;
+const OFF_REGISTER_HUD: usize = 152;
+const OFF_UNREGISTER_HUD: usize = 160;
+
+const GET_IS_LOADING_SCREEN_ACTIVE: u64 = 0x6F9A64F38E2B40A7;
+const PLAYER_PED_ID: u64 = 0x6471F11FF69D8A77;
+const GET_ENTITY_COORDS: u64 = 0x6C660BB25792A0F9;
+/// The player's position is read this often, in seconds.
+const READ_EVERY: f64 = 0.25;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct StrView {
+    pub data: *const u8,
+    pub len: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Handle {
+    pub id: u32,
+    pub generation: u32,
+}
+
+#[repr(C)]
+pub struct HostHeader {
+    pub size: u32,
+    pub abi_major: u16,
+    pub abi_minor: u16,
+    pub ctx: *mut c_void,
+}
+
+#[repr(C)]
+pub struct PluginInfo {
+    pub size: u32,
+    pub abi_major: u16,
+    pub abi_minor: u16,
+    pub name: StrView,
+    pub version: StrView,
+    pub author: StrView,
+}
+
+#[repr(C)]
+pub struct NativeCall {
+    pub size: u32,
+    pub arg_count: u32,
+    pub return_count: u32,
+    pub flags: u32,
+    pub args: [u64; 32],
+    pub returns: [u64; 4],
+}
+
+/// The start of VISE's drawing table: what is used here.
+#[repr(C)]
+pub struct DrawApi {
+    pub size: u32,
+    pub ctx: *mut c_void,
+    pub width: f32,
+    pub height: f32,
+    pub rect: RectFn,
+    pub rect_outline: OutlineFn,
+    pub line: LineFn,
+    /// draw_text and measure_text, not used.
+    pub text_scaled: [usize; 2],
+    pub text: TextFn,
+    pub measure: MeasureFn,
+}
+
+pub type LogFn = unsafe extern "C" fn(*mut c_void, i32, StrView);
+pub type TickFn = unsafe extern "C" fn(*mut c_void, f64);
+pub type HudFn = unsafe extern "C" fn(*mut c_void, *const DrawApi);
+pub type RegisterFn<F> = unsafe extern "C" fn(*mut c_void, F, *mut c_void, *mut Handle) -> i32;
+pub type UnregisterFn = unsafe extern "C" fn(*mut c_void, Handle) -> i32;
+pub type NativeFn = unsafe extern "C" fn(*mut c_void, u64, *mut NativeCall) -> i32;
+pub type RectFn = unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32);
+pub type OutlineFn = unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32);
+pub type LineFn = unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32);
+pub type TextFn = unsafe extern "C" fn(*mut c_void, f32, f32, StrView, f32, i32, f32, f32, f32, f32, i32);
+pub type MeasureFn = unsafe extern "C" fn(*mut c_void, StrView, f32, i32, *mut f32, *mut f32);
+type PadFn = unsafe extern "system" fn(u32, *mut [u16; 8]) -> u32;
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetAsyncKeyState(key: i32) -> i16;
+    fn GetForegroundWindow() -> *mut c_void;
+    fn GetWindowThreadProcessId(window: *mut c_void, process: *mut u32) -> u32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn ReadProcessMemory(process: *mut c_void, from: *const c_void, to: *mut c_void, len: usize, read: *mut usize) -> i32;
+}
+
+static HOST: AtomicUsize = AtomicUsize::new(0);
+/// Set by an internal error: nothing runs any more, the game goes on.
+static STOPPED: AtomicBool = AtomicBool::new(false);
+static HANDLES: Mutex<(Option<Handle>, Option<Handle>)> = Mutex::new((None, None));
+static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+static TAIL: LazyLock<Mutex<Tail>> = LazyLock::new(Mutex::default);
+static SINCE_READ: Mutex<f64> = Mutex::new(0.0);
+/// The game's letters and buttons, once VISE has them.
+static ATLAS: OnceLock<Box<Atlas>> = OnceLock::new();
+/// How many more times to ask VISE for them.
+static ATLAS_TRIES: AtomicU32 = AtomicU32::new(2400);
+/// The mods folder is beside the game's program, like VISE's plugins folder.
+static DISPLAY: LazyLock<Mutex<Display>> = LazyLock::new(|| {
+    let game = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("mods")));
+    Mutex::new(Display::new(game.unwrap_or_else(|| "mods".into())))
+});
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn view(s: &str) -> StrView {
+    StrView { data: s.as_ptr(), len: s.len() }
+}
+
+/// A function of VISE's table with VISE's context. None when stopped, or when this VISE does not have it.
+fn host_fn<T: Copy>(off: usize) -> Option<(T, *mut c_void)> {
+    let host = HOST.load(Ordering::Acquire) as *const HostHeader;
+    // SAFETY: `host` is null or the table VISE gave, valid until shutdown,
+    // which clears HOST; its size says which places exist. T is the type
+    // vise.h gives to the function at `off`.
+    unsafe {
+        if host.is_null() || ((*host).size as usize) < off + size_of::<usize>() {
+            return None;
+        }
+        let place = host.cast::<u8>().add(off).cast::<usize>();
+        (place.read_unaligned() != 0).then(|| (place.cast::<T>().read_unaligned(), (*host).ctx))
+    }
+}
+
+fn log(level: i32, text: &str) {
+    if let Some((f, ctx)) = host_fn::<LogFn>(OFF_LOG) {
+        // SAFETY: VISE copies the text during the call.
+        unsafe { f(ctx, level, view(&format!("[TrajetCarte] {text}"))) };
+    }
+}
+
+/// Runs `f`; an internal error stops this extension alone.
+fn guarded(f: impl FnOnce()) {
+    if STOPPED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Err(error) = catch_unwind(AssertUnwindSafe(f)) {
+        STOPPED.store(true, Ordering::Relaxed);
+        let why = error.downcast_ref::<String>().map(String::as_str).or(error.downcast_ref::<&str>().copied());
+        log(LOG_ERROR, &format!("arret apres une erreur : {}", why.unwrap_or("inconnue")));
+    }
+}
+
+/// The game's own memory. Windows checks each read: a bad address gives
+/// false, not a crash.
+struct Own;
+
+impl Memory for Own {
+    fn read(&self, address: u64, out: &mut [u8]) -> bool {
+        let mut read = 0;
+        // SAFETY: Windows writes at most `out.len()` bytes in `out`, and refuses an unreadable source.
+        let ok = unsafe {
+            ReadProcessMemory(GetCurrentProcess(), address as *const c_void, out.as_mut_ptr().cast(), out.len(), &mut read)
+        };
+        ok != 0 && read == out.len()
+    }
+}
+
+const KEY_T: i32 = 0x54;
+/// XInput's Y.
+const PAD_Y: u16 = 0x8000;
+/// Asking for a pad that is not there is slow: one try this often, in seconds.
+const PAD_SEARCH: f64 = 1.0;
+
+/// The pad that answered last, and when to look for one again.
+static PAD: Mutex<(Option<u32>, f64)> = Mutex::new((None, 0.0));
+static XINPUT: LazyLock<Option<PadFn>> = LazyLock::new(|| {
+    let name: Vec<u16> = "xinput1_4.dll".encode_utf16().chain([0]).collect();
+    // SAFETY: A system library, already loaded when the game reads a pad with
+    // it; the type is that of XInputGetState, whose state is 16 bytes.
+    unsafe {
+        let module = LoadLibraryW(name.as_ptr());
+        let f = if module.is_null() { module } else { GetProcAddress(module, c"XInputGetState".as_ptr().cast()) };
+        (!f.is_null()).then(|| std::mem::transmute::<*mut c_void, PadFn>(f))
+    }
+});
+
+/// The buttons down on the pad. None without a pad.
+fn pad(now: f64) -> Option<u16> {
+    let get = (*XINPUT)?;
+    let ask = |slot: u32| {
+        let mut state = [0_u16; 8]; // a counter (32 bits), the buttons, the sticks
+        // SAFETY: `state` has the size of XINPUT_STATE. Its counter wants an
+        // alignment of 4, which x64 does not need.
+        (unsafe { get(slot, &mut state) } == 0).then_some(state[2])
+    };
+    let mut known = lock(&PAD);
+    if let Some(buttons) = known.0.and_then(ask) {
+        return Some(buttons);
+    }
+    known.0 = None;
+    if now < known.1 {
+        return None;
+    }
+    known.1 = now + PAD_SEARCH;
+    known.0 = (0..4).find(|&slot| ask(slot).is_some());
+    known.0.and_then(ask)
+}
+
+/// Y or T, down or not, and which of the two to show. Never down when another window is in front.
+fn button(now: f64) -> (bool, Shown) {
+    let mut process = 0;
+    // SAFETY: Plain questions to Windows; a null window is accepted.
+    let (ours, key) = unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
+        (process == std::process::id(), GetAsyncKeyState(KEY_T) < 0)
+    };
+    let pad = pad(now);
+    let down = key || pad.is_some_and(|buttons| buttons & PAD_Y != 0);
+    (ours && down, if pad.is_some() { Shown::PadY } else { Shown::KeyT })
+}
+
+/// `font` is there when the game's letters can be drawn.
+struct Overlay<'a> {
+    api: &'a DrawApi,
+    font: Option<(&'static Atlas, Painter)>,
+}
+
+const SEMIBOLD: i32 = 1;
+
+impl Canvas for Overlay<'_> {
+    fn line(&mut self, a: [f32; 2], b: [f32; 2], [r, g, bl, al]: Colour, thickness: f32) {
+        // SAFETY: The table is valid during VISE's drawing callback, the only place an Overlay is made.
+        unsafe { (self.api.line)(self.api.ctx, a[0], a[1], b[0], b[1], r, g, bl, al, thickness) };
+    }
+
+    // VISE has no circle: a square with corners rounded all the way is one.
+    fn disc(&mut self, c: [f32; 2], radius: f32, [r, g, b, a]: Colour) {
+        let side = radius * 2.0;
+        // SAFETY: As for line.
+        unsafe { (self.api.rect)(self.api.ctx, c[0] - radius, c[1] - radius, side, side, r, g, b, a, radius) };
+    }
+
+    fn ring(&mut self, c: [f32; 2], radius: f32, [r, g, b, a]: Colour, thickness: f32) {
+        let side = radius * 2.0;
+        // SAFETY: As for line.
+        unsafe {
+            (self.api.rect_outline)(self.api.ctx, c[0] - radius, c[1] - radius, side, side, r, g, b, a, radius, thickness);
+        }
+    }
+
+    fn rect(&mut self, [x, y, w, h]: [f32; 4], [r, g, b, a]: Colour, rounding: f32) {
+        // SAFETY: As for line.
+        unsafe { (self.api.rect)(self.api.ctx, x, y, w, h, r, g, b, a, rounding) };
+    }
+
+    fn text(&mut self, at: [f32; 2], text: &str, size: f32, [r, g, b, a]: Colour) {
+        const LEFT: i32 = 0;
+        // SAFETY: As for line; VISE reads the text during the call.
+        unsafe { (self.api.text)(self.api.ctx, at[0], at[1], view(text), size, SEMIBOLD, r, g, b, a, LEFT) };
+    }
+
+    fn text_width(&self, text: &str, size: f32) -> f32 {
+        let (mut width, mut height) = (0.0, 0.0);
+        // SAFETY: As for text; VISE writes both during the call.
+        unsafe { (self.api.measure)(self.api.ctx, view(text), size, SEMIBOLD, &mut width, &mut height) };
+        width
+    }
+
+    fn atlas(&self) -> Option<&'static Atlas> {
+        self.font.as_ref().map(|f| f.0)
+    }
+
+    fn image(&mut self, atlas: &Atlas, place: [f32; 4], from: [f32; 4], colour: Colour) {
+        if let Some((_, painter)) = &self.font {
+            painter.draw(atlas, place, from, colour);
+        }
+    }
+}
+
+unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const DrawApi) {
+    guarded(|| {
+        // SAFETY: Null or VISE's table, valid during this call.
+        let Some(api) = (unsafe { draw.as_ref() }) else { return };
+        if (api.size as usize) < size_of::<DrawApi>() || !(api.width > 1.0 && api.height > 1.0) {
+            return;
+        }
+        let before = Instant::now();
+        // A dot nobody sees says whether VISE has the picture ready to draw.
+        let font = ATLAS.get().map(|atlas| &**atlas).zip(Painter::new());
+        let font = font.filter(|(atlas, painter)| painter.draw(atlas, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], [0.0; 4]));
+        let mut overlay = Overlay { api, font };
+        let mut display = lock(&DISPLAY);
+        let now = START.elapsed().as_secs_f64();
+        let line = display.frame(&Own, now, [api.width, api.height], &mut overlay, &|| button(now), |f| f(&lock(&TAIL)));
+        display.took(before.elapsed().as_secs_f64());
+        drop(display);
+        if let Some(line) = line {
+            log(LOG_INFO, &line);
+        }
+    });
+}
+
+/// Calls a function of the game. None when VISE refuses.
+fn native(id: u64, args: &[u64]) -> Option<[u64; 4]> {
+    let (f, ctx) = host_fn::<NativeFn>(OFF_INVOKE_NATIVE)?;
+    let mut call = NativeCall {
+        size: size_of::<NativeCall>() as u32,
+        arg_count: args.len() as u32,
+        return_count: 0,
+        flags: 0,
+        args: [0; 32],
+        returns: [0; 4],
+    };
+    call.args[..args.len()].copy_from_slice(args);
+    // SAFETY: Called from VISE's tick, where the game's functions may be called.
+    (unsafe { f(ctx, id, &mut call) } == OK).then_some(call.returns)
+}
+
+fn player() -> Option<[f32; 3]> {
+    if native(GET_IS_LOADING_SCREEN_ACTIVE, &[])?[0] & 0xFF != 0 {
+        return None;
+    }
+    let ped = native(PLAYER_PED_ID, &[])?;
+    if ped[..2] == [0, 0] {
+        return None;
+    }
+    let at = native(GET_ENTITY_COORDS, &[ped[0], ped[1], 1])?;
+    let at = commun::vec3_from_cells([at[0], at[1]]);
+    (at != [0.0; 3]).then_some(at)
+}
+
+/// Asks VISE for the game's letters, in play: the map may come any time.
+fn ask_atlas() {
+    if ATLAS.get().is_some() || ATLAS_TRIES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let left = ATLAS_TRIES.fetch_sub(1, Ordering::Relaxed) - 1;
+    match jeu::ask() {
+        Answer::Ready(atlas) => {
+            log(LOG_INFO, &format!("police et boutons du jeu : prets, {} images", atlas.icons.len()));
+            let _ = ATLAS.set(atlas);
+        }
+        Answer::Wait if left > 0 => {}
+        Answer::Wait => log(LOG_INFO, "police et boutons du jeu : absents, police de VISE"),
+        Answer::Never(why) => {
+            ATLAS_TRIES.store(0, Ordering::Relaxed);
+            log(LOG_INFO, &format!("police et boutons du jeu : absents ({why}), police de VISE"));
+        }
+    }
+}
+
+unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
+    guarded(|| {
+        let mut since = lock(&SINCE_READ);
+        *since += dt;
+        if *since < READ_EVERY {
+            return;
+        }
+        *since = 0.0;
+        if let Some(at) = player() {
+            lock(&TAIL).push(at, START.elapsed().as_millis() as u64);
+            ask_atlas();
+        }
+    });
+}
+
+/// Called by VISE when it loads the extension.
+///
+/// # Safety
+/// `host` and `info` come from VISE; `host` stays valid until `vise_plugin_shutdown`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vise_plugin_init(host: *const HostHeader, info: *mut PluginInfo) -> i32 {
+    if host.is_null() || info.is_null() {
+        return ERR_INVALID_ARG;
+    }
+    // SAFETY: Both are valid, see above.
+    unsafe {
+        if (*host).abi_major != 1 || (*host).abi_minor < 8 {
+            return ERR_ABI_MISMATCH;
+        }
+        *info = PluginInfo {
+            size: size_of::<PluginInfo>() as u32,
+            abi_major: 1,
+            abi_minor: 8,
+            name: view("TrajetCarte"),
+            version: view(env!("CARGO_PKG_VERSION")),
+            author: view("local"),
+        };
+    }
+    HOST.store(host as usize, Ordering::Release);
+    STOPPED.store(false, Ordering::Relaxed);
+    LazyLock::force(&START);
+    let (mut tick, mut hud) = (Handle::default(), Handle::default());
+    let user = std::ptr::null_mut();
+    // SAFETY: The callbacks live as long as the module; VISE writes the handles during the calls.
+    let status = unsafe {
+        match (host_fn::<RegisterFn<TickFn>>(OFF_REGISTER_TICK), host_fn::<RegisterFn<HudFn>>(OFF_REGISTER_HUD)) {
+            (Some((add_tick, ctx)), Some((add_hud, _))) => match add_tick(ctx, on_tick, user, &mut tick) {
+                OK => {
+                    lock(&HANDLES).0 = Some(tick);
+                    add_hud(ctx, on_hud, user, &mut hud)
+                }
+                refused => refused,
+            },
+            _ => ERR_ABI_MISMATCH,
+        }
+    };
+    if status != OK {
+        vise_plugin_shutdown();
+        return status;
+    }
+    lock(&HANDLES).1 = Some(hud);
+    log(LOG_INFO, concat!("version ", env!("CARGO_PKG_VERSION"), " demarree"));
+    OK
+}
+
+/// Called by VISE before it unloads the extension.
+#[unsafe(no_mangle)]
+pub extern "C" fn vise_plugin_shutdown() {
+    let (tick, hud) = std::mem::take(&mut *lock(&HANDLES));
+    for (handle, off) in [(hud, OFF_UNREGISTER_HUD), (tick, OFF_UNREGISTER_TICK)] {
+        if let (Some(handle), Some((remove, ctx))) = (handle, host_fn::<UnregisterFn>(off)) {
+            // SAFETY: The handle VISE gave for this callback.
+            unsafe { remove(ctx, handle) };
+        }
+    }
+    HOST.store(0, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_memory_is_read_and_a_bad_address_refused() {
+        let source = [1_u8, 2, 3, 4];
+        let mut out = [0; 4];
+        assert!(Own.read(source.as_ptr() as u64, &mut out));
+        assert_eq!(out, source);
+        assert!(!Own.read(0x10, &mut out));
+    }
+
+    #[test]
+    fn the_tables_match_vise_h() {
+        assert_eq!((size_of::<NativeCall>(), size_of::<PluginInfo>()), (304, 56));
+        assert_eq!(std::mem::offset_of!(DrawApi, width), 16);
+        assert_eq!(std::mem::offset_of!(DrawApi, rect), 24);
+        assert_eq!(std::mem::offset_of!(DrawApi, line), 40);
+        assert_eq!(std::mem::offset_of!(DrawApi, text), 64);
+        assert_eq!(std::mem::offset_of!(DrawApi, measure), 72);
+    }
+}
