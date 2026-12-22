@@ -1,6 +1,6 @@
 <!-- Goes in a <tab> of NativeSettings.xml: the options of Retrace, in English. -->
 <section label="Retrace">
-  <row label="Route on the map" help="On the map, Y (or T) shows the route, plays or pauses it, and hides it once the replay is over. Hold Y to play faster, or to hide the route the rest of the time. No removes everything from the map but keeps recording."
+  <row label="Route on the map" help="On the map, Y (or T) shows the route, plays or pauses it, and hides it once the replay is over. Hold Y to change the replay speed, or to hide the route the rest of the time. No removes everything from the map but keeps recording."
        mode="restart" file="mods" key="trajet_trace" kind="toggle" default="1">
     <choice value="0" label="No" />
     <choice value="1" label="Yes" />
@@ -15,7 +15,7 @@
     <choice value="0" label="No" />
     <choice value="1" label="Yes" />
   </row>
-  <row label="Replay speed" help="Speed at the start. Automatic fits the whole route in 45 seconds at most. On the map, hold Y during the replay to go four times faster."
+  <row label="Replay speed" help="Speed at the start. Automatic fits the whole route in 45 seconds at most. On the map, hold Y during the replay to go faster step by step, up to 8 times; let go to keep the speed; hold again to go slower."
        mode="restart" file="mods" key="trajet_vitesse" kind="slider" default="0">
     <choice value="0" label="Automatic" />
     <choice value="1" label="Real time" />

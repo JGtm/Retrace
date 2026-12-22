@@ -2,7 +2,9 @@
 //! and replays it, on demand. A VISE extension (plugins\RetraceMap.asi).
 //!
 //! On the map, with Y (or the T key): show the track, then play or pause;
-//! after the end, hide it. Held during the replay: faster. Held while it stands still: hide it.
+//! after the end, hide it. Held during the replay: the speed goes up step by
+//! step, and stays when let go; held again, it goes down. Held while it stands
+//! still: hide it.
 //!
 //! Settings in ReglagesMods.ini, also in the game's Settings, Mods tab:
 //! - trajet_trace: 0 turns all this off;

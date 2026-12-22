@@ -212,13 +212,18 @@ impl Display {
         let press = self.button.update(down, now);
         match (&mut self.shown, press) {
             (None, Press::Short) => line = Some(self.show(settings, now, view.centre[2], tail)),
-            // Held during the replay: faster. Held while it stands still: hidden.
+            // Held during the replay: faster, or slower the time after; it stays so. Held while it stands still: hidden.
             (Some(_), Press::Long) if !self.moving => {
                 self.shown = None;
                 line = Some("trajet masque".to_owned());
             }
             (Some((_, player)), _) => {
-                player.fast = down && (player.fast || press == Press::Long);
+                if !down {
+                    player.let_go();
+                }
+                if press == Press::Long && player.playing {
+                    player.next_pace();
+                }
                 player.advance(dt);
                 if press != Press::None && self.moving && !player.playing {
                     // Its end came first: nothing left to pause or to speed up.
@@ -229,7 +234,7 @@ impl Display {
                     player.play_or_pause();
                     line = Some(if player.playing { "lecture" } else { "pause" }.to_owned());
                 } else if press == Press::Long {
-                    line = Some(format!("avance rapide, vitesse x{:.1}", player.speed()));
+                    line = Some(format!("vitesse x{:.1}", player.speed()));
                 }
             }
             _ => {}
@@ -402,7 +407,7 @@ mod tests {
         // Shown whole, and it stays so.
         let (sheet, line) = tap(&mut d, &g, 100.0, &none);
         assert!(line.unwrap().contains("3 points enregistres et 0 recents, les deux personnages, lecture de 20.0 s, vitesse x1.0, 0 sauts"));
-        assert_eq!((track(&sheet, BLUE).len(), sheet.words("FULL ROUTE")), (2, 1));
+        assert_eq!((track(&sheet, BLUE).len(), sheet.words("PLAY")), (2, 5));
         assert_eq!(track(&frame(&mut d, &g, 100.8, &none).0, BLUE).len(), 2);
         // Played from the start; the view is missing for one frame.
         assert_eq!(tap(&mut d, &g, 101.0, &none).1.unwrap(), "lecture");
@@ -416,23 +421,27 @@ mod tests {
         assert_eq!(line.unwrap(), "pause");
         let done = track(&sheet, faded(Who::Unknown));
         assert_eq!((done.len(), done[0].1[0].round()), (1, 1013.0), "5.3 s at 10 m/s");
-        // Paused: it does not move. Played again, then Y held: four times as fast, until let go.
+        // Paused: it does not move. Played again, then Y held: twice as fast, and it stays so.
         assert_eq!(track(&frame(&mut d, &g, 107.0, &none).0, faded(Who::Unknown)), done);
         let place = |sheet: &Sheet| track(sheet, faded(Who::Unknown))[0].1[0].round();
         assert_eq!(tap(&mut d, &g, 107.5, &none).1.unwrap(), "lecture");
         assert_eq!(place(&press(&mut d, &g, 107.7, &none, true).0), 1015.0);
         let (sheet, line) = press(&mut d, &g, 108.2, &none, true);
-        assert_eq!(line.unwrap(), "avance rapide, vitesse x4.0");
+        assert_eq!(line.unwrap(), "vitesse x2.0");
         let from = place(&sheet);
-        assert_eq!(place(&press(&mut d, &g, 108.6, &none, true).0), from + 16.0);
+        assert_eq!(place(&press(&mut d, &g, 108.6, &none, true).0), from + 8.0);
         let (sheet, line) = frame(&mut d, &g, 108.7, &none);
         assert!(line.is_none() && d.shown.is_some(), "let go: neither paused nor hidden");
-        assert_eq!(place(&sheet), from + 17.0);
-        assert_eq!(place(&frame(&mut d, &g, 109.0, &none).0), from + 20.0);
+        assert_eq!(place(&sheet), from + 10.0);
+        assert_eq!(place(&frame(&mut d, &g, 109.0, &none).0), from + 16.0, "let go: still as fast");
+        // Held again: slower.
+        press(&mut d, &g, 109.02, &none, true);
+        assert_eq!(press(&mut d, &g, 109.45, &none, true).1.unwrap(), "vitesse x1.0");
+        frame(&mut d, &g, 109.5, &none);
         // Held up to the end: the whole track stays on screen.
-        press(&mut d, &g, 109.1, &none, true);
-        for i in 0..12 {
-            press(&mut d, &g, 109.6 + f64::from(i) * 0.5, &none, true);
+        press(&mut d, &g, 109.6, &none, true);
+        for i in 0..11 {
+            press(&mut d, &g, 110.1 + f64::from(i) * 0.5, &none, true);
         }
         assert!(d.shown.as_ref().is_some_and(|(_, p)| p.whole() && !p.playing));
         frame(&mut d, &g, 115.2, &none);
@@ -481,9 +490,9 @@ mod tests {
         let mut d = Display::new(f.0.clone());
         frame(&mut d, &g, 1.0, &none);
         let (sheet, _) = tap(&mut d, &g, 1.5, &none);
-        assert_eq!(sheet.words("PLAYING"), 1, "the option plays at once");
+        assert_eq!(sheet.words("PAUSE"), 5, "the option plays at once");
         d.french = true;
-        assert_eq!(frame(&mut d, &g, 1.55, &none).0.words("LECTURE"), 1);
+        assert_eq!(frame(&mut d, &g, 1.55, &none).0.words("ACCELERER (MAINTENIR)"), 5);
         g.open(false);
         assert!(frame(&mut d, &g, 1.6, &none).1.unwrap().starts_with("carte fermee"));
         g.open(true);

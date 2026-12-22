@@ -1,6 +1,6 @@
 <!-- Section a placer dans un <tab> de NativeSettings.xml : options de Retrace dans Parametres > Mods. -->
 <section label="Retrace">
-  <row label="Trajet sur la carte" help="Sur la carte, Y (ou T) affiche le chemin parcouru, le lit ou le met en pause, et le masque à la fin de la lecture ; maintenir Y accélère la lecture, ou masque le trajet le reste du temps. Non retire tout de la carte, sans arrêter l'enregistrement."
+  <row label="Trajet sur la carte" help="Sur la carte, Y (ou T) affiche le chemin parcouru, le lit ou le met en pause, et le masque à la fin de la lecture ; maintenir Y change la vitesse de lecture, ou masque le trajet le reste du temps. Non retire tout de la carte, sans arrêter l'enregistrement."
        mode="restart" file="mods" key="trajet_trace" kind="toggle" default="1">
     <choice value="0" label="Non" />
     <choice value="1" label="Oui" />
@@ -15,7 +15,7 @@
     <choice value="0" label="Non" />
     <choice value="1" label="Oui" />
   </row>
-  <row label="Vitesse de lecture" help="Vitesse de départ. Automatique fait tenir tout le trajet en 45 secondes au plus. Sur la carte, maintenir Y pendant la lecture va quatre fois plus vite."
+  <row label="Vitesse de lecture" help="Vitesse de départ. Automatique fait tenir tout le trajet en 45 secondes au plus. Sur la carte, maintenir Y pendant la lecture accélère par paliers, jusqu'à 8 fois plus vite ; relâcher garde la vitesse ; maintenir de nouveau ralentit."
        mode="restart" file="mods" key="trajet_vitesse" kind="slider" default="0">
     <choice value="0" label="Automatique" />
     <choice value="1" label="Temps réel" />

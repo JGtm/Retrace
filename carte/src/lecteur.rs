@@ -6,15 +6,20 @@ use crate::lecture::Replay;
 
 /// Held longer than this, in seconds, is a long press.
 const LONG: f64 = 0.4;
-/// Times faster while the button is held.
-const FAST: f64 = 4.0;
+/// Held on, it is one more long press each time this many seconds go by.
+const AGAIN: f64 = 0.7;
+/// How many times faster the replay goes. One button for both ways, as on a
+/// lamp: held, it goes up; let go and held again, it goes down. At either end
+/// it turns back.
+const PACES: [f64; 5] = [0.5, 1.0, 2.0, 4.0, 8.0];
+const FIRST_PACE: usize = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Press {
     None,
     /// Let go after a short press.
     Short,
-    /// Just became a long press.
+    /// Just became a long press, or still is one after `AGAIN`.
     Long,
 }
 
@@ -23,23 +28,28 @@ pub enum Press {
 pub struct Button {
     ready: bool,
     since: Option<f64>,
-    long: bool,
+    /// When the last long press was told.
+    long: Option<f64>,
 }
 
 impl Button {
     pub fn update(&mut self, down: bool, now: f64) -> Press {
         if !down {
             self.ready = true;
-            if self.since.take().is_none() || std::mem::take(&mut self.long) {
+            if self.long.take().is_some() | self.since.take().is_none() {
                 return Press::None;
             }
             return Press::Short;
         }
-        if !self.ready || self.long {
+        if !self.ready {
             return Press::None;
         }
-        self.long = now - *self.since.get_or_insert(now) >= LONG;
-        if self.long { Press::Long } else { Press::None }
+        let since = *self.since.get_or_insert(now);
+        if now - self.long.unwrap_or(since) < if self.long.is_some() { AGAIN } else { LONG } {
+            return Press::None;
+        }
+        self.long = Some(now);
+        Press::Long
     }
 }
 
@@ -49,8 +59,11 @@ pub struct Player {
     pub replay: Replay,
     pub at: f64,
     pub playing: bool,
-    /// The button is held: faster.
-    pub fast: bool,
+    /// Which of `PACES`. It stays through a pause.
+    pace: usize,
+    up: bool,
+    /// The pace changed since the button is down.
+    held: bool,
     /// Played up to the end.
     pub done: bool,
 }
@@ -58,7 +71,7 @@ pub struct Player {
 impl Player {
     pub fn new(replay: Replay, playing: bool) -> Self {
         let at = if playing { 0.0 } else { replay.length() };
-        Self { replay, at, playing, fast: false, done: false }
+        Self { replay, at, playing, pace: FIRST_PACE, up: true, held: false, done: false }
     }
 
     pub fn whole(&self) -> bool {
@@ -73,21 +86,32 @@ impl Player {
         self.playing = !self.playing;
     }
 
-    fn rate(&self) -> f64 {
-        if self.fast { FAST } else { 1.0 }
+    /// What holding the button does next: faster, or slower.
+    pub fn faster(&self) -> bool {
+        self.pace == 0 || (self.up && self.pace + 1 < PACES.len())
+    }
+
+    pub fn next_pace(&mut self) {
+        self.up = self.faster();
+        self.pace = if self.up { self.pace + 1 } else { self.pace - 1 };
+        self.held = true;
+    }
+
+    /// The button is up: the next time, the other way.
+    pub fn let_go(&mut self) {
+        self.up ^= std::mem::take(&mut self.held);
     }
 
     /// Times faster than in the game.
     pub fn speed(&self) -> f64 {
-        self.replay.speed * self.rate()
+        self.replay.speed * PACES[self.pace]
     }
 
     pub fn advance(&mut self, dt: f64) {
         if self.playing {
-            self.at = (self.at + dt * self.rate()).min(self.replay.length());
+            self.at = (self.at + dt * PACES[self.pace]).min(self.replay.length());
             self.playing = !self.whole();
             self.done = !self.playing;
-            self.fast &= self.playing;
         }
     }
 
@@ -122,7 +146,12 @@ pub mod tests {
         assert_eq!(b.update(true, 7.0), Press::None);
         assert_eq!(b.update(true, 7.5), Press::Long);
         assert_eq!(b.update(true, 7.6), Press::None);
-        assert_eq!(b.update(false, 7.7), Press::None);
+        assert_eq!(b.update(true, 8.1), Press::None);
+        assert_eq!(b.update(true, 8.25), Press::Long, "still held: once more");
+        assert_eq!(b.update(true, 8.3), Press::None);
+        assert_eq!(b.update(false, 8.4), Press::None);
+        assert_eq!(b.update(true, 9.0), Press::None);
+        assert_eq!(b.update(true, 9.45), Press::Long, "a new press starts from nothing");
     }
 
     #[test]
@@ -154,18 +183,36 @@ pub mod tests {
     }
 
     #[test]
-    fn it_goes_faster_while_asked_and_stops_at_the_end_all_the_same() {
+    fn held_on_the_speed_goes_up_then_down_and_let_go_it_turns_back() {
+        let hold = |p: &mut Player, n: usize| -> Vec<f64> { (0..n).map(|_| { p.next_pace(); p.speed() }).collect() };
         let mut p = player(true);
-        p.fast = true;
+        assert_eq!(hold(&mut p, 9), [2.0, 4.0, 8.0, 4.0, 2.0, 1.0, 0.5, 1.0, 2.0], "every speed comes by");
+        // One step too far: held again, it comes back.
+        let mut p = player(true);
+        hold(&mut p, 2);
+        p.let_go();
+        p.let_go();
+        assert!(!p.faster());
+        assert_eq!(hold(&mut p, 1), [2.0]);
+        p.let_go();
+        assert!(p.faster());
+        // Let go at an end: only one way is left.
+        assert_eq!(hold(&mut p, 2), [4.0, 8.0]);
+        assert!(!p.faster());
+        p.let_go();
+        assert!(!p.faster());
+        assert_eq!(hold(&mut p, 1), [4.0]);
+        let mut p = player(true);
+        hold(&mut p, 1);
         p.advance(3.0);
-        assert_eq!((p.at, p.speed()), (12.0, 4.0));
-        p.fast = false;
+        p.play_or_pause();
         p.advance(3.0);
-        assert_eq!((p.at, p.speed()), (15.0, 1.0));
-        p.fast = true;
+        p.play_or_pause();
+        p.advance(3.0);
+        assert_eq!((p.at, p.speed()), (12.0, 2.0), "a pause does not change it");
+        p.next_pace();
         p.advance(10.0);
         assert!(p.whole() && !p.playing);
-        assert_eq!(p.speed(), 1.0, "nothing moves any more");
     }
 
     #[test]

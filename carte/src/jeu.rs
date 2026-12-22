@@ -4,7 +4,7 @@
 //! extensions: they come from two functions of vise_core.dll
 //! (core/include/vise/{game_ui,dx12_imgui_overlay}.hpp, VISE 0.9.5).
 
-use crate::barre::{Atlas, Face, Font, Glyph};
+use crate::barre::{Atlas, Font, Glyph};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 
@@ -168,11 +168,10 @@ pub unsafe fn copy(raw: &RawAtlas) -> Option<Atlas> {
     unsafe {
         let mut fonts = Vec::new();
         for f in list(raw.fonts, raw.font_count) {
-            let face = match name(f.face) {
-                Some("condensed") => Face::Condensed,
-                Some("heavy") => Face::Heavy,
-                _ => continue,
-            };
+            // The font of the button hints, in its sizes.
+            if name(f.face) != Some("heavy") {
+                continue;
+            }
             if f.cap <= 0 || f.glyph_count > 65_536 {
                 return None;
             }
@@ -180,16 +179,13 @@ pub unsafe fn copy(raw: &RawAtlas) -> Option<Atlas> {
                 let place = [g.x, g.y, g.w, g.h].map(f32::from);
                 Some((char::from_u32(g.code)?, Glyph { place, offset: g.xoff.into(), advance: g.advance.into() }))
             });
-            fonts.push(Font { face, cap_top: f.cap_top as f32, cap: f.cap as f32, glyphs: glyphs.collect() });
+            fonts.push(Font { cap_top: f.cap_top as f32, cap: f.cap as f32, glyphs: glyphs.collect() });
         }
         let icons: HashMap<_, _> = list(raw.icons, raw.icon_count)
             .iter()
             .filter_map(|r| Some((name(r.name)?.to_owned(), [r.x, r.y, r.w, r.h].map(f32::from))))
             .collect();
-        [Face::Condensed, Face::Heavy]
-            .iter()
-            .all(|face| fonts.iter().any(|f| f.face == *face))
-            .then_some(Atlas { size: [raw.width as f32, raw.height as f32], fonts, icons })
+        (!fonts.is_empty()).then_some(Atlas { size: [raw.width as f32, raw.height as f32], fonts, icons })
     }
 }
 
@@ -245,7 +241,7 @@ mod tests {
         };
         // SAFETY: Everything above is valid.
         let atlas = unsafe { copy(&raw) }.unwrap();
-        assert_eq!((atlas.fonts.len(), atlas.icons["btn_y"]), (2, [1.0, 2.0, 40.0, 41.0]));
+        assert_eq!((atlas.fonts.len(), atlas.icons["btn_y"]), (1, [1.0, 2.0, 40.0, 41.0]));
         let g = atlas.fonts[0].glyphs[&'A'];
         assert_eq!((g.place, g.offset, g.advance), ([10.0, 20.0, 30.0, 40.0], -2.0, 25.0));
         raw.font_count = 2;
