@@ -1,8 +1,8 @@
-# Licences tierces
+# Third-party licences
 
 ## Leonida-Map-Tracker
 
-Lecture du cadrage de la carte et ses calculs (`carte/src/cadrage.rs`).
+Reading the view of the map, and its maths (`carte/src/cadrage.rs`).
 
 ```text
 MIT License
@@ -31,7 +31,7 @@ SOFTWARE.
 
 ## VISE
 
-Mesures et couleurs de l'interface du jeu relevées par son kit d'interface, description de ses tables
+Sizes and colours of the game's interface, measured by its UI kit, and the layout of its tables
 (`carte/src/barre.rs`, `carte/src/jeu.rs`, `carte/src/lib.rs`).
 
 ```text

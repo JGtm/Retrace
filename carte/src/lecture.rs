@@ -63,6 +63,9 @@ const WHOLE: f64 = 45.0;
 /// A jump on screen, in seconds, and the share of a replay all of them may take.
 const JUMP: f64 = 0.9;
 const JUMPS_SHARE: f64 = 0.25;
+/// A death takes this many times longer: there is more to see. All of it goes
+/// to the place of the death, see `leaving`.
+const DEATH_TIMES: f64 = 1.8;
 /// A break shorter than this is no jump: the player was still there.
 const JUMP_MIN: f32 = 20.0;
 /// Standing still lasts no longer than this in the replay, in real seconds.
@@ -70,6 +73,11 @@ const WAIT_MAX: f64 = 1.0;
 /// Slower than this, in metres per second, the player was standing for a part
 /// of the time: the recorder joins two points a few metres and hours apart.
 const SLOWEST: f64 = 1.0;
+
+/// The share of a jump spent at the place that is left.
+pub fn leaving(death: bool) -> f32 {
+    if death { 1.0 - 0.5 / DEATH_TIMES as f32 } else { 0.5 }
+}
 
 pub struct Replay {
     /// When each point is reached, in seconds on screen.
@@ -106,7 +114,13 @@ impl Replay {
                 _ => 0.0,
             })
             .collect();
-        let count = jumps.iter().filter(|&&j| j).count() as f64;
+        // How long each jump lasts, in jumps.
+        let times = |i: usize| match pair(i) {
+            _ if !jumps[i] => 0.0,
+            Some((a, _)) if a.flags & DEATH != 0 => DEATH_TIMES,
+            _ => 1.0,
+        };
+        let count = (0..spots.len()).map(times).sum::<f64>();
         let (speed, jump) = match speed {
             Some(speed) => (speed.max(0.1), JUMP),
             None => {
@@ -117,9 +131,9 @@ impl Replay {
         let mut now = 0.0;
         let reached = real
             .iter()
-            .zip(&jumps)
-            .map(|(dt, &jumped)| {
-                now += if jumped { jump } else { dt / speed };
+            .enumerate()
+            .map(|(i, dt)| {
+                now += if jumps[i] { jump * times(i) } else { dt / speed };
                 now
             })
             .collect();
@@ -193,10 +207,10 @@ mod tests {
         for speed in [1.0, 60.0] {
             let r = Replay::new(&s, Some(speed));
             assert_eq!(r.jumps(), 2);
-            assert!((r.length() - (4.0 / speed + 2.0 * JUMP)).abs() < 1e-9);
+            assert!((r.length() - (4.0 / speed + (1.0 + DEATH_TIMES) * JUMP)).abs() < 1e-9);
         }
         let r = Replay::new(&s, Some(1.0));
-        assert_eq!(r.at(&s, 3.0 + JUMP / 2.0), Step::Jump { from: 2, k: 0.5, death: true });
+        assert_eq!(r.at(&s, 3.0 + JUMP * DEATH_TIMES / 2.0), Step::Jump { from: 2, k: 0.5, death: true });
         assert!(matches!(r.at(&s, r.length() - 0.01), Step::Jump { from: 5, death: false, .. }));
     }
 

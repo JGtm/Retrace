@@ -59,6 +59,9 @@ const GET_IS_LOADING_SCREEN_ACTIVE: u64 = 0x6F9A64F38E2B40A7;
 const PLAYER_PED_ID: u64 = 0x6471F11FF69D8A77;
 const GET_ENTITY_COORDS: u64 = 0x6C660BB25792A0F9;
 const GET_PLAYER_CHARACTER_HASH: u64 = 0x6BB683FC651CCE47;
+const GET_CURRENT_LANGUAGE: u64 = 0x397CA033246E825A;
+/// Its answer when the game is in French (seen in game on 21/12/2026).
+const LANGUAGE_FRENCH: u32 = 0xAA17_6149;
 /// The player's position is read this often, in seconds.
 const READ_EVERY: f64 = 0.25;
 
@@ -154,6 +157,8 @@ static STOPPED: AtomicBool = AtomicBool::new(false);
 static HANDLES: Mutex<(Option<Handle>, Option<Handle>)> = Mutex::new((None, None));
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 static TAIL: LazyLock<Mutex<Tail>> = LazyLock::new(Mutex::default);
+/// The language of the game, see `GET_CURRENT_LANGUAGE`.
+static FRENCH: AtomicBool = AtomicBool::new(false);
 static SINCE_READ: Mutex<f64> = Mutex::new(0.0);
 /// The game's letters and buttons, once VISE has them.
 static ATLAS: OnceLock<Box<Atlas>> = OnceLock::new();
@@ -353,6 +358,7 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const DrawApi) {
         }
         let mut overlay = Overlay { api, font };
         let mut display = lock(&DISPLAY);
+        display.french = FRENCH.load(Ordering::Relaxed);
         let now = START.elapsed().as_secs_f64();
         let line = display.frame(&Own, now, [api.width, api.height], &mut overlay, &|| button(now), |f| f(&lock(&TAIL)));
         display.took(before.elapsed().as_secs_f64());
@@ -425,6 +431,9 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
         if let Some((at, who)) = player() {
             lock(&TAIL).push(at, START.elapsed().as_millis() as u64, who);
             ask_atlas();
+            if let Some(answer) = native(GET_CURRENT_LANGUAGE, &[]) {
+                FRENCH.store(answer[0] as u32 == LANGUAGE_FRENCH, Ordering::Relaxed);
+            }
         }
     });
 }

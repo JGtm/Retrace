@@ -1,103 +1,105 @@
 # Retrace
 
-Le chemin parcouru dans GTA VI (mode histoire), dessiné sur la carte du jeu et relu à la demande, comme le
-« Hero's Path » de Zelda.
+**See everywhere you have been in GTA VI, drawn on the game's own map, and watch it play back.** It is the Hero's Path of
+Zelda, for Jason and Lucia.
 
-![Aperçu de la barre de lecture](docs/apercu.png)
+![Animation: the route appears on the map, then a small Lucia and a small Jason replay it in turn](docs/replay.gif)
 
-*Aperçu dessiné hors du jeu, avec une police de remplacement. En jeu, la police est celle de GTA VI.*
+*Drawn outside the game by the mod's own code, on a made-up map. In the game, it is on the real map.*
 
-## Utilisation
+## What it does
 
-Ouvrir la carte. Le trajet n'est jamais affiché tant qu'on ne le demande pas.
+- **Records your route while you play** story mode, on foot, by car, by boat or in the air.
+- **Draws it on the pause menu's map** when you press a button. It stays hidden the rest of the time.
+- **Replays it** in the order you played it, with a small figure walking the line.
+- **Tells Jason from Lucia.** Jason is blue, Lucia is peach, and each has their own figure.
 
-| Bouton (manette, ou clavier) | Effet |
+![The figures and the effects: Lucia on foot, Jason in a vehicle, the part already replayed, a character switch, a death, a respawn](docs/effects.png)
+
+- What is left to replay is bright. What has been replayed is see-through.
+- When a character dies, the figure blinks red and breaks in two. A teleport or a respawn shows rings.
+- When you switch characters, one leaves and the other comes.
+
+## How to use it
+
+Open the map. The hint at the bottom of the screen shows the button.
+
+| Button | What it does |
 |---|---|
-| Y (Triangle), ou T | Affiche le trajet entier, puis lit ou met en pause ; une fois la lecture finie, le masque |
-| Maintenir pendant la lecture | Avance rapide : quatre fois plus vite, jusqu'à ce qu'on relâche |
-| Maintenir le reste du temps | Masque le trajet |
+| Y on a controller (Triangle), or T on the keyboard | Shows the whole route, then plays or pauses it. Once the replay is over, hides it |
+| Hold it during the replay | Fast forward, four times faster, until you let go |
+| Hold it the rest of the time | Hides the route |
 
-Le chemin de Jason est bleu clair, celui de Lucia est pêche, tous deux bordés de sombre comme les icônes de la carte. Pendant
-la lecture, un petit personnage refait le chemin, avec la silhouette et la couleur de celui qui était joué :
-ce qui reste à parcourir est vif, ce qui est déjà refait est transparent. Une route reprise plus tard reste vive jusqu'au
-dernier passage.
-Une téléportation montre des anneaux au départ et à l'arrivée ; une mort est en rouge avec une croix.
-Quand on change de personnage, l'un s'efface et l'autre apparaît, sans anneaux.
+The words on the map are in French when the game is in French, and in English in any other language.
 
-## Les deux parties
+## Requirements
 
-| Dossier | Fichier installé | Rôle |
-|---|---|---|
-| `enregistreur/` | `mods\Retrace.asi` (ViceHook) | Écrit le chemin dans `mods\Retrace.trk` toutes les 10 secondes, et à chaque coupure |
-| `carte/` | `plugins\RetraceMap.asi` (VISE) | Dessine et anime ce chemin sur la carte |
-| `commun/` | | Code partagé : appels au jeu, lecture des réglages |
-| `verif/` | | Test de chargement de l'enregistreur, à lancer avant une installation |
-| `menu/` | | Options à ajouter au menu Paramètres > Mods et à `ReglagesMods.ini` |
+- GTA VI 1.0.2.1 with VODKA. On any other version of the game, nothing is drawn.
+- ViceHook 0.9.0 for the recorder, and VISE 0.9.5 or later for the map.
+- An Xbox controller or a compatible one, or a keyboard. A PlayStation controller must show up as an Xbox one (Steam, DS4Windows).
+- To build it: Rust (target `x86_64-pc-windows-msvc`) and the Visual Studio C++ Build Tools.
 
-## Prérequis
-
-- GTA VI 1.0.2.1 avec VODKA. Sur une autre version du jeu, rien n'est tracé.
-- ViceHook 0.9.0 pour l'enregistreur, VISE 0.9.5 ou plus récent pour la carte.
-- Une manette Xbox ou compatible. Une manette PlayStation doit être présentée comme une manette Xbox (Steam, DS4Windows).
-- Pour compiler : Rust (cible `x86_64-pc-windows-msvc`) et les Build Tools C++ de Visual Studio.
-
-## Compiler et installer
+## Build and install
 
 ```powershell
 cargo test --release
 cargo build --release
 ```
 
-Puis, jeu fermé :
+Then, with the game closed:
 
-1. Copier `target\release\retrace.dll` dans `mods` sous le nom `Retrace.asi`.
-2. Copier `target\release\RetraceMap.dll` dans `plugins` sous le nom `RetraceMap.asi`.
-3. Ajouter le contenu de `menu\ReglagesMods-retrace.ini` à `mods\ReglagesMods.ini`.
-4. Pour les options dans le menu du jeu, ajouter `menu\NativeSettings-retrace.xml` à `mods\NativeSettings.xml`.
-5. Dans `vise.ini`, ajouter `overlay_init_delay_ms = 0`. Sans cette ligne, VISE prépare les lettres du jeu avant son module de
-   dessin et l'aide s'affiche avec la police de VISE. Si le jeu se bloque au lancement, la retirer.
+1. Copy `target\release\retrace.dll` to the `mods` folder and name it `Retrace.asi`.
+2. Copy `target\release\RetraceMap.dll` to the `plugins` folder and name it `RetraceMap.asi`.
+3. In `vise.ini`, add `overlay_init_delay_ms = 0`. Without it, the words on the map are not in the game's font. If the game
+   hangs when it starts, remove that line.
+4. Optional: add `menu\ReglagesMods-retrace.ini` to `mods\ReglagesMods.ini` to change the settings below.
+5. Optional: with the Native Settings mod, add `menu\NativeSettings-retrace.en.xml` to `mods\NativeSettings.xml` to change
+   them from the game's menu (`menu\NativeSettings-retrace.xml` is the same in French).
 
-Journaux : lignes `[Retrace]` de `mods\ViceHook.log` et `[RetraceMap]` de `vise.log`.
+Your route is saved in `mods\Retrace.trk`. Delete that file to start again from nothing.
 
-## Options
+If something goes wrong, look for `[Retrace]` in `mods\ViceHook.log` and `[RetraceMap]` in `vise.log`. The logs are in French.
 
-Les réglages gardent leur premier nom, `trajet_`, pour ne pas perdre les choix déjà faits.
+## Settings
 
-| Réglage | Valeur de départ | Effet |
+They go in `mods\ReglagesMods.ini`. Their names are in French: the mod was first called Trajet.
+
+| Setting | Default | What it does |
 |---|---|---|
-| `trajet_actif` | 1 | 0 arrête l'enregistrement |
-| `trajet_trace` | 1 | 0 : jamais sur la carte |
-| `trajet_personnage_joue` | 0 | 0 : Jason et Lucia, dans l'ordre du temps ; 1 : seulement le personnage joué |
-| `trajet_animation` | 0 | 1 : la lecture démarre dès l'affichage |
-| `trajet_vitesse` | 0 | Combien de fois plus vite que dans le jeu ; 0 fait tenir tout le trajet en 45 secondes au plus |
-| `trajet_tolerance_pied`, `trajet_tolerance_vehicule` | 1 et 2,5 | Écart maximal entre la ligne et le chemin réel, en mètres |
+| `trajet_actif` | 1 | 0 stops recording |
+| `trajet_trace` | 1 | 0 never shows anything on the map |
+| `trajet_personnage_joue` | 0 | 0 shows both characters, 1 only the one you are playing |
+| `trajet_animation` | 0 | 1 starts the replay as soon as the route is shown |
+| `trajet_vitesse` | 0 | How many times faster than in the game. 0 fits the whole route in 45 seconds at most |
+| `trajet_tolerance_pied`, `trajet_tolerance_vehicule` | 1 and 2.5 | How far the line may be from your real path, in metres, on foot and in a vehicle |
 
-## Comment ça marche
+## Known limits
 
-- **Un point quand le chemin tourne, pas quand le temps passe.** Une ligne droite à 300 km/h donne un point tous les
-  250 m, une épingle en donne beaucoup. Une heure simulée : 1 253 points, 14 Ko, écart maximal de 2,5 m.
-- **Coupures.** Un voyage rapide, un chargement, un changement de personnage ou une mort coupe la ligne. Un saut brusque
-  aussi : plus de 15 m à pied (porte, cinématique) ou de 50 m en véhicule.
-- **Croisements.** Toutes les bordures sont dessinées avant tous les traits : un croisement reste net. Le trait transparent
-  n'est dessiné qu'une fois à chaque endroit, sinon il foncerait là où le chemin se croise ou se répète.
-  Au-delà de 20 000 formes par image, la bordure n'est plus dessinée, pour garder le jeu fluide.
-- **Format** : décrit en tête de `enregistreur/src/track.rs`. 32 octets d'en-tête, puis 14 octets par point.
-- **Calage sur la carte** : chaque point est posé à son altitude réelle, avec deux images du jeu de retard. Le cadrage
-  est lu dans la mémoire du jeu.
-- **Style du jeu** : VISE tire la police et les boutons des fichiers du jeu. S'il n'y arrive pas, sa propre police les remplace.
+- There is one route for all your saves. If you load an older save, what you did since then stays on the map.
+- A taxi ride or a move made by a mission looks like a teleport.
+- A jump of less than 15 m on foot, or 50 m in a vehicle, is joined by a straight line.
+- Points recorded before version 0.5.0 of the recorder do not say who was played. They are drawn in blue.
+- `trajet_carte = 1` puts pink dots on the map. It is an old experiment, off by default.
 
-## Limites connues
+## How it works
 
-- Un seul fichier, quelle que soit la sauvegarde chargée.
-- Les points enregistrés avant la version 0.5.0 ne disent pas qui était joué : ils sont en bleu, et restent affichés avec
-  « Personnage joué ».
-- Après le rechargement d'une sauvegarde, le chemin fait depuis cette sauvegarde reste affiché.
-- Un saut de moins de 15 m à pied, ou de 50 m en véhicule, est relié par un trait droit.
-- Un taxi et un déplacement de mission se voient comme une téléportation.
-- Les points enregistrés avant la version 0.2.0 n'ont pas d'altitude : ils prennent celle du point connu le plus proche.
-- `trajet_carte = 1` pose des points roses sur la carte : c'est un ancien essai, coupé par défaut.
+| Folder | Installed as | Role |
+|---|---|---|
+| `enregistreur/` | `mods\Retrace.asi` (ViceHook) | The recorder. Writes the route every 10 seconds, and at each break |
+| `carte/` | `plugins\RetraceMap.asi` (VISE) | Draws and replays the route on the map |
+| `commun/` | | Shared code: calls to the game, settings |
+| `verif/` | | Loads the recorder outside the game, to test it before installing |
+| `menu/` | | Settings to add to `ReglagesMods.ini` and to the game's menu |
 
-## Droits
+- **A point when the path bends, not when time passes.** A straight road at 300 km/h takes a point every 250 m, a hairpin
+  takes many. In a simulated hour of play: 1,253 points, 14 KB, and never more than 2.5 m from the real path.
+- **Breaks.** Fast travel, a loading screen, a character switch or a death cuts the line, so no straight line crosses the map.
+- **Crossings.** All the dark edges are drawn under all the lines, and the see-through part is drawn once at each place.
+  Above 20,000 shapes in a frame the edge is left out, to keep the game smooth.
+- **Placed on the map.** Each point is drawn at its real altitude. The view of the map is read from the game's memory.
+- **File format.** Described at the top of `enregistreur/src/track.rs`: a 32-byte header, then 14 bytes per point.
 
-Licence MIT. Le calcul du cadrage vient de Leonida-Map-Tracker, et les mesures de l'interface du jeu viennent de VISE :
-voir `LICENCES-TIERCES.md`. Aucun fichier du jeu n'est dans ce dépôt.
+## Licence
+
+MIT. The maths of the map's view come from Leonida-Map-Tracker, and the measurements of the game's interface come from VISE:
+see `LICENCES-TIERCES.md`. There is no file from the game in this repository.

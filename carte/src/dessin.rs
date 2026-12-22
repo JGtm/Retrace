@@ -2,9 +2,10 @@
 
 use crate::barre::Atlas;
 use crate::cadrage::{Clip, NEAR, View};
-use crate::lecture::{Replay, Spot, Step};
+use crate::lecture::{Replay, Spot, Step, leaving};
 use crate::track::{Mode, Who};
 use crate::voile::Veil;
+use std::f32::consts::PI;
 use std::ops::Range;
 
 pub type Colour = [f32; 4];
@@ -53,6 +54,14 @@ fn body(who: Who) -> Colour {
 /// The dark edge of the line, the colour of the game's panels.
 pub const EDGE: Colour = [0.125, 0.125, 0.173, 1.0];
 const DEATH: Colour = [1.0, 0.2, 0.15, 1.0];
+/// The size of the figure.
+const FIGURE: f32 = 1.25;
+/// Where the figure breaks in two, from its feet.
+const WAIST: f32 = 12.4;
+/// A killed figure blinks this many times, both colours counted, before it
+/// breaks at this part of the effect.
+const BLINKS: f32 = 6.0;
+const BREAKS_AT: f32 = 0.45;
 const BLACK: Colour = [0.0, 0.0, 0.0, 0.85];
 
 /// On a screen 1080 high, like all sizes here but STEP.
@@ -120,6 +129,36 @@ fn cut(a: [f32; 2], b: [f32; 2], screen: [f32; 2]) -> Option<([f32; 2], [f32; 2]
 
 /// A segment on the screen, in pixels.
 pub type Stroke = ([f32; 2], [f32; 2]);
+
+/// From, to, and how wide. The feet are at 0, the head at 28.
+type Limb = ([f32; 2], [f32; 2], f32);
+
+/// `step`: how far apart the feet are.
+fn limbs(who: Who, step: f32) -> Vec<Limb> {
+    if who == Who::Lucia {
+        vec![
+            ([-3.0, 30.0], [-7.6, 29.6], 2.6),
+            ([-7.6, 29.6], [-10.0, 25.0], 3.4),
+            ([-10.0, 25.0], [-9.4 - step * 0.4, 19.0], 2.2),
+            ([-1.8, 12.0], [-step - 1.8, 1.0], 3.0),
+            ([1.8, 12.0], [step + 1.8, 1.0], 3.0),
+            ([-1.9, 12.2], [1.9, 12.2], 4.4),
+            ([0.0, 12.0], [0.0, 20.0], 3.8),
+            ([-2.4, 20.6], [2.4, 20.6], 3.0),
+            ([-3.4, 20.4], [-step - 5.6, 13.0], 2.2),
+            ([3.4, 20.4], [step + 5.6, 13.0], 2.2),
+        ]
+    } else {
+        vec![
+            ([-2.0, 11.0], [-step - 2.2, 1.0], 3.8),
+            ([2.0, 11.0], [step + 2.2, 1.0], 3.8),
+            ([0.0, 12.5], [0.0, 18.5], 7.4),
+            ([-4.4, 20.0], [4.4, 20.0], 4.6),
+            ([-5.6, 20.0], [-step - 7.6, 12.0], 3.2),
+            ([5.6, 20.0], [step + 7.6, 12.0], 3.2),
+        ]
+    }
+}
 
 /// Where dots round the line: at both ends of each stretch, and at the sharp
 /// turns, where two wide segments leave a notch. Each with its segment.
@@ -328,85 +367,118 @@ impl Scene<'_> {
         (0..2).all(|i| (0.0..=self.screen[i]).contains(&p[i]))
     }
 
-    /// First half: the figure vanishes where it was. Second half: it comes
-    /// back where it goes on from. Red, with a cross, for a death. When the
-    /// other character takes over nobody travelled: one leaves, the other
-    /// comes, without the rings.
+    /// First the figure vanishes where it was, then it comes back where it
+    /// goes on from. Killed, it blinks red and breaks in two. When the other
+    /// character takes over nobody travelled: one leaves, the other comes,
+    /// without the rings.
     fn jump(&mut self, from: Spot, to: Spot, k: f32, death: bool) {
-        let leaving = k < 0.5;
-        let part = if leaving { k * 2.0 } else { k * 2.0 - 1.0 };
-        let spot = if leaving { from } else { to };
+        let share = leaving(death);
+        let leaves = k < share;
+        let part = if leaves { k / share } else { (k - share) / (1.0 - share) };
+        let spot = if leaves { from } else { to };
         let Some(p) = self.view.clip(spot.at, self.screen).pixel().filter(|&p| self.inside(p)) else { return };
         let u = self.unit();
-        let red = death && leaving;
-        let own = if red { DEATH } else { bright(spot.who) };
+        if death && leaves {
+            return self.death(p, spot.who, part);
+        }
         // The ring opens and fades as it leaves, and closes on the new place.
-        let open = if leaving { part } else { 1.0 - part };
-        if red || !from.hands_over(&to) {
-            let colour = [own[0], own[1], own[2], 1.0 - open * 0.8];
-            self.canvas.ring(p, (6.0 + 44.0 * open) * u, colour, 4.0 * u);
-            self.canvas.ring(p, (3.0 + 24.0 * open) * u, colour, 2.0 * u);
+        let open = if leaves { part } else { 1.0 - part };
+        if !from.hands_over(&to) {
+            self.rings(p, open, bright(spot.who));
         }
-        self.figure(p, 1.0 - open, 0.0, Mode::Foot, spot.who, if red { DEATH } else { body(spot.who) });
-        if red {
-            let arm = 13.0 * u;
-            for (thickness, c) in [(8.0 * u, BLACK), (4.5 * u, DEATH)] {
-                self.canvas.line([p[0] - arm, p[1] - arm], [p[0] + arm, p[1] + arm], c, thickness);
-                self.canvas.line([p[0] - arm, p[1] + arm], [p[0] + arm, p[1] - arm], c, thickness);
-            }
-        }
+        self.base(p, (1.0 - open) * u, Mode::Foot, spot.who, body(spot.who));
+        self.person(p, (1.0 - open) * u, 0.0, spot.who, body(spot.who), None);
     }
 
-    /// A small person standing at `p`, `size` from 0 to 1: Jason with wide
-    /// shoulders, Lucia slimmer, her hair tied behind.
+    fn rings(&mut self, p: [f32; 2], open: f32, [r, g, b, _]: Colour) {
+        let u = self.unit();
+        let colour = [r, g, b, 1.0 - open * 0.8];
+        self.canvas.ring(p, (6.0 + 44.0 * open) * u, colour, 4.0 * u);
+        self.canvas.ring(p, (3.0 + 24.0 * open) * u, colour, 2.0 * u);
+    }
+
+    /// Killed at `p`; `part` goes from 0 to 1.
+    fn death(&mut self, p: [f32; 2], who: Who, part: f32) {
+        let u = self.unit();
+        if part < BREAKS_AT {
+            // Red first, then its own colour, and so on; red when it breaks.
+            let red = ((part / BREAKS_AT * BLINKS) as u32).is_multiple_of(2);
+            let colour = if red { DEATH } else { body(who) };
+            self.base(p, u, Mode::Foot, who, colour);
+            return self.person(p, u, 0.0, who, colour, None);
+        }
+        let fall = (part - BREAKS_AT) / (1.0 - BREAKS_AT);
+        self.rings(p, fall, DEATH);
+        // The two halves fall, lie there, then shrink away.
+        let size = ((1.0 - fall) / 0.25).min(1.0) * u;
+        self.base(p, size, Mode::Foot, who, DEATH);
+        self.person(p, size, 0.0, who, DEATH, Some((fall / 0.6).min(1.0)));
+    }
+
+    /// A small person standing at `p`, `size` from 0 to 1.
     fn figure(&mut self, p: [f32; 2], size: f32, swing: f32, mode: Mode, who: Who, colour: Colour) {
-        let u = self.unit() * size * 1.25;
+        let u = self.unit() * size;
+        self.base(p, u, mode, who, colour);
+        self.person(p, u, swing, who, colour, None);
+    }
+
+    /// What the figure stands on. The two parts of the line meet under it:
+    /// nothing shows through.
+    fn base(&mut self, p: [f32; 2], u: f32, mode: Mode, who: Who, colour: Colour) {
+        let u = u * FIGURE;
         if u < 0.1 {
             return;
         }
-        let at = |x: f32, y: f32| [p[0] + x * u, p[1] - y * u];
-        // The two parts of the line meet under this base: nothing shows through.
         // Up to the ring when there is one, so no sliver of line shows in between.
         let base = if mode.on_foot() { 7.0 } else { 8.9 };
         self.canvas.disc(p, (base + EDGE_WIDTH) * u, EDGE);
-        self.canvas.disc(p, base * u, bright(who));
+        self.canvas.disc(p, base * u, if colour == DEATH { DEATH } else { bright(who) });
         if !mode.on_foot() {
             self.canvas.ring(p, 11.0 * u, colour, 2.5 * u); // on wheels, on water or in the air
         }
-        let step = swing * 5.0;
-        // From, to, and how wide.
-        let limbs: &[([f32; 2], [f32; 2], f32)] = if who == Who::Lucia {
-            &[
-                ([-3.0, 30.0], [-7.6, 29.6], 2.6),
-                ([-7.6, 29.6], [-10.0, 25.0], 3.4),
-                ([-10.0, 25.0], [-9.4 - step * 0.4, 19.0], 2.2),
-                ([-1.8, 12.0], [-step - 1.8, 1.0], 3.0),
-                ([1.8, 12.0], [step + 1.8, 1.0], 3.0),
-                ([-1.9, 12.2], [1.9, 12.2], 4.4),
-                ([0.0, 12.0], [0.0, 20.0], 3.8),
-                ([-2.4, 20.6], [2.4, 20.6], 3.0),
-                ([-3.4, 20.4], [-step - 5.6, 13.0], 2.2),
-                ([3.4, 20.4], [step + 5.6, 13.0], 2.2),
-            ]
-        } else {
-            &[
-                ([-2.0, 11.0], [-step - 2.2, 1.0], 3.8),
-                ([2.0, 11.0], [step + 2.2, 1.0], 3.8),
-                ([0.0, 12.5], [0.0, 18.5], 7.4),
-                ([-4.4, 20.0], [4.4, 20.0], 4.6),
-                ([-5.6, 20.0], [-step - 7.6, 12.0], 3.2),
-                ([5.6, 20.0], [step + 7.6, 12.0], 3.2),
-            ]
-        };
-        // A dark edge under the whole figure first, so it shows on any map.
-        for (extra, c) in [(3.0, BLACK), (0.0, colour)] {
-            for &(a, b, width) in limbs {
-                self.canvas.line(at(a[0], a[1]), at(b[0], b[1]), c, (width + extra) * u);
-                for end in [a, b] {
-                    self.canvas.disc(at(end[0], end[1]), (width + extra) / 2.0 * u, c);
+    }
+
+    /// Jason with wide shoulders, or Lucia, slimmer, her hair tied behind.
+    /// `broken`: in two at the waist, from 0, still in one piece, to 1, on
+    /// the ground.
+    fn person(&mut self, p: [f32; 2], u: f32, swing: f32, who: Who, colour: Colour, broken: Option<f32>) {
+        let u = u * FIGURE;
+        if u < 0.1 {
+            return;
+        }
+        let limbs = limbs(who, swing * 5.0);
+        let halves: &[Option<bool>] = if broken.is_some() { &[Some(false), Some(true)] } else { &[None] };
+        for &half in halves {
+            // Where a point of the figure goes: the top falls to the right, the legs to the left.
+            let at = |[x, y]: [f32; 2]| {
+                let (x, y) = match (half, broken) {
+                    (Some(top), Some(k)) => {
+                        let fall = k * k;
+                        let (turn, pivot, shift) = if top {
+                            (1.45 * fall, WAIST, [2.0 * k + 5.0 * fall, 5.0 * (k * PI).sin() - 9.0 * fall])
+                        } else {
+                            (-1.2 * fall, 0.0, [-2.0 * fall, 1.5 * fall])
+                        };
+                        let (sin, cos) = turn.sin_cos();
+                        let y = y - pivot;
+                        (x * cos + y * sin + shift[0], y * cos - x * sin + pivot + shift[1])
+                    }
+                    _ => (x, y),
+                };
+                [p[0] + x * u, p[1] - y * u]
+            };
+            // A dark edge under the whole figure first, so it shows on any map.
+            for (extra, c) in [(3.0, BLACK), (0.0, colour)] {
+                for &(a, b, width) in limbs.iter().filter(|l| half.is_none_or(|top| top == (l.0[1].max(l.1[1]) > WAIST))) {
+                    self.canvas.line(at(a), at(b), c, (width + extra) * u);
+                    for end in [a, b] {
+                        self.canvas.disc(at(end), (width + extra) / 2.0 * u, c);
+                    }
+                }
+                if half != Some(false) {
+                    self.canvas.disc(at([0.0, 28.0]), (5.0 + extra / 2.0) * u, c);
                 }
             }
-            self.canvas.disc(at(0.0, 28.0), (5.0 + extra / 2.0) * u, c);
         }
     }
 
@@ -659,18 +731,43 @@ pub mod tests {
     }
 
     #[test]
-    fn a_jump_leaves_one_place_and_arrives_at_the_other_and_a_death_is_red() {
-        for (flag, colour) in [(0, BLUE), (crate::track::DEATH, DEATH)] {
+    fn a_jump_leaves_one_place_and_arrives_at_the_other() {
+        for flag in [0, crate::track::DEATH] {
             let s = [spot(-200.0, 0, BREAK), spot(-100.0, 1_000, flag), spot(400.0, 1_000, BREAK), spot(500.0, 2_000, 0)];
             let r = Replay::new(&s, Some(1.0));
-            let leaving = draw(|scene| { scene.replay(&s, &r, 1.0 + 0.9 * 0.25); });
+            let long = r.length() - 2.0;
+            let leaving = draw(|scene| { scene.replay(&s, &r, 1.0 + long * 0.4); });
             assert_eq!(leaving.rings[0].0, [860.0, 600.0]);
-            assert_eq!(leaving.rings[0].2[..3], colour[..3]);
+            assert_eq!(leaving.rings[0].2[..3], if flag == 0 { BLUE } else { DEATH }[..3]);
             assert_eq!(leaving.of(DEATH).is_empty(), flag == 0);
-            let arriving = draw(|scene| { scene.replay(&s, &r, 1.0 + 0.9 * 0.75); });
-            assert_eq!(arriving.rings[0].0, [1360.0, 600.0]);
+            let arriving = draw(|scene| { scene.replay(&s, &r, 1.0 + long * 0.9); });
+            assert_eq!((arriving.rings[0].0, &arriving.rings[0].2[..3]), ([1360.0, 600.0], &BLUE[..3]));
+            assert!(arriving.of(DEATH).is_empty());
             // No line joins the two places.
             assert!(leaving.of(BLUE).iter().chain(&arriving.of(faded(Who::Unknown))).all(|l| l.1[0] <= 860.0 || l.0[0] >= 1360.0 || l.0 == l.1));
+        }
+    }
+
+    #[test]
+    fn a_killed_figure_blinks_red_then_breaks_in_two_and_is_gone() {
+        for who in [Who::Jason, Who::Lucia] {
+            let at = |part: f32| draw(|scene| scene.death([960.0, 600.0], who, part));
+            let red: Vec<bool> = (0..6).map(|i| !at((i as f32 + 0.5) / BLINKS * BREAKS_AT).of(DEATH).is_empty()).collect();
+            assert_eq!(red, [true, false, true, false, true, false]);
+            // It breaks from where it stood: nothing leaps.
+            let whole = draw(|scene| scene.person([960.0, 600.0], scene.unit(), 0.0, who, DEATH, None));
+            let mut first = at(BREAKS_AT).of(DEATH);
+            let mut standing = whole.of(DEATH);
+            let order = |a: &Stroke, b: &Stroke| a.partial_cmp(b).unwrap();
+            first.sort_by(order);
+            standing.sort_by(order);
+            assert_eq!(first, standing);
+            // On the ground: the head on one side, the feet on the other.
+            let down = at(BREAKS_AT + (1.0 - BREAKS_AT) * 0.65);
+            let xs = down.dots(DEATH);
+            let (left, right) = (xs.iter().copied().fold(f32::MAX, f32::min), xs.iter().copied().fold(0.0, f32::max));
+            assert!(left < 955.0 && right > 975.0, "{left} {right}");
+            assert!(at(1.0).of(DEATH).is_empty());
         }
     }
 
@@ -720,11 +817,13 @@ pub mod tests {
             let around = sheet.dots(body(who));
             assert!(!around.is_empty() && around.iter().all(|at| (at - x).abs() < 20.0), "{around:?}");
         }
-        // Killed, then the other one: the death shows.
+        // Killed, then the other one: the death shows, and nobody travels.
         let mut s = s;
         s[1].flags = crate::track::DEATH;
-        let sheet = draw(|scene| { scene.replay(&s, &r, 1.0 + 0.9 * 0.25); });
-        assert_eq!(sheet.rings.len(), 2);
+        let r = Replay::new(&s, Some(1.0));
+        let long = r.length() - 2.0;
+        assert!(!draw(|scene| { scene.replay(&s, &r, 1.0 + long * 0.5); }).of(DEATH).is_empty());
+        assert!(draw(|scene| { scene.replay(&s, &r, 1.0 + long * 0.9); }).rings.is_empty());
     }
 
     #[test]

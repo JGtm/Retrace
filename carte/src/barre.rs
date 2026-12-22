@@ -85,6 +85,55 @@ pub enum Shown {
     KeyT,
 }
 
+/// What is written on the map.
+#[derive(Debug)]
+pub struct Words {
+    /// The button's hint while the track is hidden.
+    show: &'static str,
+    whole: &'static str,
+    playing: &'static str,
+    fast: &'static str,
+    paused: &'static str,
+    speed: &'static str,
+    play: &'static str,
+    pause: &'static str,
+    hide: &'static str,
+    hold_fast: &'static str,
+    hold_hide: &'static str,
+    /// Between the units and the tenths.
+    point: &'static str,
+}
+
+pub const ENGLISH: Words = Words {
+    show: "RETRACE",
+    whole: "FULL ROUTE",
+    playing: "PLAYING",
+    fast: "FAST FORWARD",
+    paused: "PAUSED",
+    speed: "SPEED",
+    play: "PLAY",
+    pause: "PAUSE",
+    hide: "HIDE",
+    hold_fast: "FAST FORWARD (HOLD)",
+    hold_hide: "HIDE (HOLD)",
+    point: ".",
+};
+
+pub const FRENCH: Words = Words {
+    show: "TRAJET",
+    whole: "TRAJET ENTIER",
+    playing: "LECTURE",
+    fast: "AVANCE RAPIDE",
+    paused: "PAUSE",
+    speed: "VITESSE",
+    play: "LIRE",
+    pause: "PAUSE",
+    hide: "MASQUER",
+    hold_fast: "AVANCE RAPIDE (MAINTENIR)",
+    hold_hide: "MASQUER (MAINTENIR)",
+    point: ",",
+};
+
 struct Pen<'a> {
     canvas: &'a mut dyn Canvas,
     u: f32,
@@ -168,12 +217,12 @@ impl Pen<'_> {
     }
 }
 
-/// A speed as it is read: 12, 1,5 or 0,25.
-fn times(speed: f64) -> String {
+/// A speed as it is read: 12, 1.5 or 0.25.
+fn times(speed: f64, point: &str) -> String {
     let digits = if speed < 1.0 { 2 } else { usize::from(speed < 10.0) };
     let text = format!("{speed:.digits$}");
     let text = if digits > 0 { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
-    text.replace('.', ",")
+    text.replace('.', point)
 }
 
 fn pen(canvas: &mut dyn Canvas, screen: [f32; 2]) -> Pen<'_> {
@@ -181,28 +230,28 @@ fn pen(canvas: &mut dyn Canvas, screen: [f32; 2]) -> Pen<'_> {
 }
 
 /// What the button does while the track is hidden.
-pub fn hint(canvas: &mut dyn Canvas, screen: [f32; 2], shown: Shown) {
-    pen(canvas, screen).hints(screen, shown, &["TRAJET"]);
+pub fn hint(canvas: &mut dyn Canvas, screen: [f32; 2], shown: Shown, words: &Words) {
+    pen(canvas, screen).hints(screen, shown, &[words.show]);
 }
 
 /// Where the replay is, its speed, and the button. Between the game's list,
 /// on the left, and its own hints, on the right.
-pub fn bar(canvas: &mut dyn Canvas, screen: [f32; 2], player: &Player, shown: Shown) {
+pub fn bar(canvas: &mut dyn Canvas, screen: [f32; 2], player: &Player, shown: Shown, words: &Words) {
     let mut pen = pen(canvas, screen);
     let (u, cap) = (pen.u, CAP * pen.u);
     // The second hint is what holding the button does.
     let (state, hints): (_, &[&str]) = match (player.playing, player.whole()) {
-        (true, _) => (if player.fast { "AVANCE RAPIDE" } else { "LECTURE" }, &["PAUSE", "AVANCE RAPIDE (MAINTENIR)"]),
-        _ if player.done => ("TRAJET ENTIER", &["MASQUER"]),
-        (_, true) => ("TRAJET ENTIER", &["LIRE", "MASQUER (MAINTENIR)"]),
-        _ => ("PAUSE", &["LIRE", "MASQUER (MAINTENIR)"]),
+        (true, _) => (if player.fast { words.fast } else { words.playing }, &[words.pause, words.hold_fast]),
+        _ if player.done => (words.whole, &[words.hide]),
+        (_, true) => (words.whole, &[words.play, words.hold_hide]),
+        _ => (words.paused, &[words.play, words.hold_hide]),
     };
     let left = (screen[0] - PANEL_WIDTH * u) / 2.0;
     let top = screen[1] - (PANEL_BOTTOM + PANEL_HEIGHT) * u;
     pen.canvas.rect([left, top, PANEL_WIDTH * u, PANEL_HEIGHT * u], PANEL, 0.0);
     let (left, right) = (left + PAD * u, left + (PANEL_WIDTH - PAD) * u);
     pen.word(state, [left, top + 13.0 * u], Face::Condensed, cap, WORD);
-    let speed = format!("VITESSE \u{d7}{}", times(player.speed()));
+    let speed = format!("{} \u{d7}{}", words.speed, times(player.speed(), words.point));
     let start = right - pen.width(&speed, Face::Condensed, cap);
     pen.word(&speed, [start, top + 13.0 * u], Face::Condensed, cap, WORD);
     // The game's slider: a pink part, and a thin mark at its end.
@@ -253,7 +302,7 @@ pub mod tests {
 
     #[test]
     fn the_hint_is_the_word_with_a_dark_edge_then_the_games_button_in_the_middle() {
-        let s = sheet(true, |s| hint(s, SCREEN, Shown::PadY));
+        let s = sheet(true, |s| hint(s, SCREEN, Shown::PadY, &FRENCH));
         // TRAJET five times, then the button.
         assert_eq!(s.images.len(), 6 * 5 + 1);
         assert_eq!(s.images.iter().filter(|i| i.2 == EDGE).count(), 24);
@@ -269,10 +318,10 @@ pub mod tests {
 
     #[test]
     fn without_the_games_font_vises_own_writes_the_same_words() {
-        let s = sheet(false, |s| hint(s, SCREEN, Shown::PadY));
+        let s = sheet(false, |s| hint(s, SCREEN, Shown::PadY, &FRENCH));
         assert_eq!((s.images.len(), s.discs.len()), (0, 2));
         assert_eq!((s.words("TRAJET"), s.words("Y")), (5, 1));
-        let s = sheet(false, |s| hint(s, SCREEN, Shown::KeyT));
+        let s = sheet(false, |s| hint(s, SCREEN, Shown::KeyT, &FRENCH));
         assert_eq!((s.rects.len(), s.words("T")), (1, 1));
     }
 
@@ -281,7 +330,7 @@ pub mod tests {
         let mut p = player(true);
         p.fast = true;
         p.at = 10.0;
-        let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::PadY));
+        let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::PadY, &FRENCH));
         for word in ["AVANCE RAPIDE", "VITESSE \u{d7}4", "PAUSE", "AVANCE RAPIDE (MAINTENIR)"] {
             assert!(s.words(word) > 0, "{word}");
         }
@@ -297,7 +346,21 @@ pub mod tests {
 
     #[test]
     fn speeds_are_not_rounded_to_something_else() {
-        assert_eq!([0.25, 0.5, 1.0, 1.53, 9.0, 10.0, 200.4].map(times), ["0,25", "0,5", "1", "1,5", "9", "10", "200"]);
+        assert_eq!([0.25, 0.5, 1.0, 1.53, 9.0, 10.0, 200.4].map(|speed| times(speed, ",")), ["0,25", "0,5", "1", "1,5", "9", "10", "200"]);
+    }
+
+    #[test]
+    fn a_game_in_another_language_than_french_gets_english() {
+        let mut p = player(true);
+        p.at = 10.0;
+        let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::PadY, &ENGLISH));
+        assert!(s.words("PLAYING") == 1 && s.words("SPEED \u{d7}1") == 1 && s.words("FAST FORWARD (HOLD)") == 5);
+        assert_eq!(times(1.53, ENGLISH.point), "1.5");
+        // The font of the game's titles and hints has all of these letters.
+        let Words { show, whole, playing, fast, paused, speed, play, pause, hide, hold_fast, hold_hide, .. } = ENGLISH;
+        for word in [show, whole, playing, fast, paused, speed, play, pause, hide, hold_fast, hold_hide] {
+            assert!(word.chars().all(|c| c.is_ascii_uppercase() || " ()".contains(c)), "{word}");
+        }
     }
 
     #[test]
@@ -305,18 +368,18 @@ pub mod tests {
         let mut p = player(true);
         p.at = 10.0;
         p.playing = false;
-        let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::KeyT));
+        let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::KeyT, &FRENCH));
         assert!(s.words("PAUSE") == 1 && s.words("LIRE") == 5 && s.words("MASQUER (MAINTENIR)") == 5);
         p.at = 40.0;
-        let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::KeyT));
+        let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::KeyT, &FRENCH));
         assert!(s.words("TRAJET ENTIER") == 1 && s.words("LIRE") == 5);
         p.done = true;
-        let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::KeyT));
+        let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::KeyT, &FRENCH));
         assert!(s.words("TRAJET ENTIER") == 1 && s.words("MASQUER") == 5 && s.words("LIRE") == 0 && s.words("T") == 1);
         // The mark stays inside the track at both ends.
         for at in [0.0, 40.0] {
             p.at = at;
-            let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::KeyT));
+            let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::KeyT, &FRENCH));
             let (whole, mark) = (s.rects[1].0, s.rects[3].0);
             assert!(mark[0] >= whole[0] - 0.01 && mark[0] + mark[2] <= whole[0] + whole[2] + 0.01);
         }

@@ -141,6 +141,8 @@ pub struct Display {
     /// The line has its edge, see `Scene`.
     edged: bool,
     cost: Cost,
+    /// The game is in French: so is what is written on the map. If not, English.
+    pub french: bool,
 }
 
 impl Display {
@@ -161,6 +163,7 @@ impl Display {
             step: STEP,
             edged: true,
             cost: Cost::default(),
+            french: false,
         }
     }
 
@@ -235,14 +238,15 @@ impl Display {
             self.moving = self.shown.as_ref().is_some_and(|(_, player)| player.playing);
         }
         let view = self.delay.view(now)?;
+        let words = if self.french { &barre::FRENCH } else { &barre::ENGLISH };
         let Some((spots, player)) = &self.shown else {
-            barre::hint(canvas, screen, shown);
+            barre::hint(canvas, screen, shown, words);
             return line;
         };
         let mut scene = Scene { view, screen, step: self.step, edged: self.edged, canvas };
         let shapes = scene.replay(spots, &player.replay, player.at);
         self.edged = scene.edged;
-        barre::bar(canvas, screen, player, shown);
+        barre::bar(canvas, screen, player, shown, words);
         self.step = next_step(self.step, shapes);
         self.cost.shapes = self.cost.shapes.max(shapes);
         line
@@ -394,11 +398,11 @@ mod tests {
         assert_eq!(press(&mut d, &g, 99.0, &none, true).1.unwrap(), "carte ouverte");
         let (sheet, line) = frame(&mut d, &g, 99.1, &none);
         assert!(line.is_none() && track(&sheet, BLUE).is_empty());
-        assert!(sheet.words("TRAJET") > 0 && sheet.rects.is_empty());
+        assert!(sheet.words("RETRACE") > 0 && sheet.rects.is_empty());
         // Shown whole, and it stays so.
         let (sheet, line) = tap(&mut d, &g, 100.0, &none);
         assert!(line.unwrap().contains("3 points enregistres et 0 recents, les deux personnages, lecture de 20.0 s, vitesse x1.0, 0 sauts"));
-        assert_eq!((track(&sheet, BLUE).len(), sheet.words("TRAJET ENTIER")), (2, 1));
+        assert_eq!((track(&sheet, BLUE).len(), sheet.words("FULL ROUTE")), (2, 1));
         assert_eq!(track(&frame(&mut d, &g, 100.8, &none).0, BLUE).len(), 2);
         // Played from the start; the view is missing for one frame.
         assert_eq!(tap(&mut d, &g, 101.0, &none).1.unwrap(), "lecture");
@@ -477,7 +481,9 @@ mod tests {
         let mut d = Display::new(f.0.clone());
         frame(&mut d, &g, 1.0, &none);
         let (sheet, _) = tap(&mut d, &g, 1.5, &none);
-        assert_eq!(sheet.words("LECTURE"), 1, "the option plays at once");
+        assert_eq!(sheet.words("PLAYING"), 1, "the option plays at once");
+        d.french = true;
+        assert_eq!(frame(&mut d, &g, 1.55, &none).0.words("LECTURE"), 1);
         g.open(false);
         assert!(frame(&mut d, &g, 1.6, &none).1.unwrap().starts_with("carte fermee"));
         g.open(true);
