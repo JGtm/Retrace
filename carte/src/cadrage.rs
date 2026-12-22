@@ -12,7 +12,8 @@
 
 use std::collections::VecDeque;
 
-const BASE: u64 = 0x1_4000_0000;
+/// Where the game is in memory.
+pub const BASE: u64 = 0x1_4000_0000;
 const RVA_MAP: u64 = 0x074F_C260;
 /// Table of the game's channels; the map camera listens to channel 0x23.
 const RVA_CHANNELS: u64 = 0x07F0_0518;

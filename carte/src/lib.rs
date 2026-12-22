@@ -3,8 +3,8 @@
 //!
 //! On the map, with Y (or the T key): show the track, then play or pause;
 //! after the end, hide it. Held during the replay: the speed goes up step by
-//! step, and stays when let go; held again, it goes down. Held while it stands
-//! still: hide it.
+//! step, and stays when let go. Held while it stands still: hide it.
+//! X (or the G key) held, during the replay only: the speed goes down.
 //!
 //! Settings in ReglagesMods.ini, also in the game's Settings, Mods tab:
 //! - trajet_trace: 0 turns all this off;
@@ -24,6 +24,7 @@ pub mod dessin;
 pub mod jeu;
 pub mod lecteur;
 pub mod lecture;
+pub mod retenue;
 pub mod voile;
 /// The file format, shared with the recorder. Not taken from the `retrace`
 /// crate: that one brings a DllMain of its own, for ViceHook.
@@ -33,6 +34,7 @@ pub mod track;
 
 use affichage::{Display, Tail};
 use barre::{Atlas, Shown};
+use affichage::Input;
 use cadrage::Memory;
 use dessin::{Canvas, Colour};
 use jeu::{Answer, Painter};
@@ -232,7 +234,9 @@ impl Memory for Own {
 }
 
 const KEY_T: i32 = 0x54;
-/// XInput's Y.
+const KEY_G: i32 = 0x47;
+/// XInput's X and Y.
+const PAD_X: u16 = 0x4000;
 const PAD_Y: u16 = 0x8000;
 /// Asking for a pad that is not there is slow: one try this often, in seconds.
 const PAD_SEARCH: f64 = 1.0;
@@ -272,17 +276,24 @@ fn pad(now: f64) -> Option<u16> {
     known.0.and_then(ask)
 }
 
-/// Y or T, down or not, and which of the two to show. Never down when another window is in front.
-fn button(now: f64) -> (bool, Shown) {
+/// Y or T and X or G, down or not, and which of them to show. Never down when another window is in front.
+fn buttons(now: f64) -> Input {
     let mut process = 0;
     // SAFETY: Plain questions to Windows; a null window is accepted.
-    let (ours, key) = unsafe {
+    let (ours, key_t, key_g) = unsafe {
         GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
-        (process == std::process::id(), GetAsyncKeyState(KEY_T) < 0)
+        (process == std::process::id(), GetAsyncKeyState(KEY_T) < 0, GetAsyncKeyState(KEY_G) < 0)
     };
     let pad = pad(now);
-    let down = key || pad.is_some_and(|buttons| buttons & PAD_Y != 0);
-    (ours && down, if pad.is_some() { Shown::PadY } else { Shown::KeyT })
+    let on = |which: u16| pad.is_some_and(|buttons| buttons & which != 0);
+    // An X the game sees too would place a marker: it is then left alone.
+    let two = pad.is_none() || retenue::ready();
+    Input {
+        main: ours && (key_t || on(PAD_Y)),
+        second: ours && (key_g || (two && on(PAD_X))),
+        two,
+        shown: if pad.is_some() { Shown::Pad } else { Shown::Keys },
+    }
 }
 
 /// `font` is there when the game's letters can be drawn.
@@ -362,11 +373,25 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const DrawApi) {
         let mut display = lock(&DISPLAY);
         display.french = FRENCH.load(Ordering::Relaxed);
         let now = START.elapsed().as_secs_f64();
-        let line = display.frame(&Own, now, [api.width, api.height], &mut overlay, &|| button(now), |f| f(&lock(&TAIL)));
+        let line = display.frame(&Own, now, [api.width, api.height], &mut overlay, &|| buttons(now), |f| f(&lock(&TAIL)));
+        if display.track_shown() {
+            retenue::prepare(&Own, cadrage::BASE);
+        }
+        // A pad only the game can read keeps its X: here it would do nothing.
+        retenue::keep(display.keeps_second() && lock(&PAD).0.is_some());
         display.took(before.elapsed().as_secs_f64());
         drop(display);
+        match retenue::news() {
+            Some(Ok(())) => log(LOG_INFO, "touche X : reservee a la lecture quand elle tourne"),
+            Some(Err(why)) => log(LOG_INFO, &format!("touche X : laissee au jeu ({why:?}), Y seul")),
+            None => {}
+        }
         if let Some(line) = line {
             log(LOG_INFO, &line);
+            if line.starts_with("carte fermee") {
+                let (read, lifted) = retenue::counts();
+                log(LOG_INFO, &format!("manette lue {read} fois par le jeu, dont {lifted} avec X cache"));
+            }
         }
     });
 }
@@ -500,6 +525,7 @@ pub extern "C" fn vise_plugin_shutdown() {
             unsafe { remove(ctx, handle) };
         }
     }
+    retenue::stop(&Own);
     HOST.store(0, Ordering::Release);
 }
 

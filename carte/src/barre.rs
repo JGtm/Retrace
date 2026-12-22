@@ -38,6 +38,16 @@ const SLIDER: f32 = 84.0;
 const SLIDER_HEIGHT: f32 = 13.0;
 /// The mark at the end of its pink part.
 const MARK: [f32; 2] = [5.0, 17.0];
+/// The circle of a button to hold: how far it is around the button, and its line.
+const RING_GAP: f32 = 2.6;
+const RING: f32 = 2.6;
+/// How much of it shows before the button is held.
+const RING_REST: f32 = 0.75;
+/// Lines in a whole circle.
+const RING_STEPS: f32 = 40.0;
+/// The speed while it changes: its height, and its bottom from that of the screen.
+const SPEED_CAP: f32 = 30.0;
+const SPEED: f32 = 108.0;
 
 /// Places are left, top, width, height in the picture's pixels.
 #[derive(Clone, Copy, Debug)]
@@ -80,11 +90,35 @@ impl Font {
     }
 }
 
-/// The button that commands the track, as it is drawn.
+/// The buttons that command the track, as they are drawn: Y and X, or T and G.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shown {
-    PadY,
-    KeyT,
+    Pad,
+    Keys,
+}
+
+/// How far each button is towards what holding it does, from 0 to 1.
+#[derive(Default)]
+pub struct Held {
+    pub main: f32,
+    pub second: f32,
+    /// The second button can be used.
+    pub two: bool,
+    pub now: f64,
+}
+
+/// A word and its button.
+#[derive(Clone, Copy)]
+struct Hint {
+    word: &'static str,
+    /// X or G, not Y or T.
+    second: bool,
+    /// It is to be held: how much of its circle is full.
+    ring: Option<f32>,
+}
+
+fn tap(word: &'static str) -> Hint {
+    Hint { word, second: false, ring: None }
 }
 
 /// What is written on the map.
@@ -95,9 +129,12 @@ pub struct Words {
     play: &'static str,
     pause: &'static str,
     hide: &'static str,
-    hold_faster: &'static str,
-    hold_slower: &'static str,
-    hold_hide: &'static str,
+    slower: &'static str,
+    faster: &'static str,
+    /// Both ways with one button.
+    speed: &'static str,
+    /// In a number.
+    point: &'static str,
 }
 
 pub const ENGLISH: Words = Words {
@@ -105,9 +142,10 @@ pub const ENGLISH: Words = Words {
     play: "PLAY",
     pause: "PAUSE",
     hide: "HIDE",
-    hold_faster: "SPEED UP (HOLD)",
-    hold_slower: "SLOW DOWN (HOLD)",
-    hold_hide: "HIDE (HOLD)",
+    slower: "SLOW DOWN",
+    faster: "SPEED UP",
+    speed: "SPEED",
+    point: ".",
 };
 
 pub const FRENCH: Words = Words {
@@ -115,9 +153,10 @@ pub const FRENCH: Words = Words {
     play: "LIRE",
     pause: "PAUSE",
     hide: "MASQUER",
-    hold_faster: "ACCÉLÉRER (MAINTENIR)",
-    hold_slower: "RALENTIR (MAINTENIR)",
-    hold_hide: "MASQUER (MAINTENIR)",
+    slower: "RALENTIR",
+    faster: "ACCÉLÉRER",
+    speed: "VITESSE",
+    point: ",",
 };
 
 struct Pen<'a> {
@@ -160,18 +199,20 @@ impl Pen<'_> {
         }
     }
 
-    /// The button, its left at `x` and its middle at `y`. Returns its width.
-    fn button(&mut self, shown: Shown, x: f32, y: f32) -> f32 {
+    /// The button, its left at `x` and its middle at `y`.
+    fn button(&mut self, shown: Shown, second: bool, x: f32, y: f32) {
         let u = self.u;
-        let (side, letter) = match shown {
-            Shown::PadY => (BUTTON * u, "Y"),
-            Shown::KeyT => (KEY * u, "T"),
+        let (side, letter, icon) = match (shown, second) {
+            (Shown::Pad, false) => (BUTTON * u, "Y", "btn_y"),
+            (Shown::Pad, true) => (BUTTON * u, "X", "btn_x"),
+            (Shown::Keys, false) => (KEY * u, "T", ""),
+            (Shown::Keys, true) => (KEY * u, "G", ""),
         };
         let place = [x, y - side / 2.0, side, side];
-        if shown == Shown::PadY {
-            if let Some((atlas, &icon)) = self.canvas.atlas().and_then(|a| Some((a, a.icons.get("btn_y")?))) {
+        if shown == Shown::Pad {
+            if let Some((atlas, &icon)) = self.canvas.atlas().and_then(|a| Some((a, a.icons.get(icon)?))) {
                 self.canvas.image(atlas, place, icon, PLAIN);
-                return side;
+                return;
             }
             let centre = [x + side / 2.0, y];
             self.canvas.disc(centre, side / 2.0, INK);
@@ -182,31 +223,57 @@ impl Pen<'_> {
         let cap = side * 0.45;
         let left = x + (side - self.width(letter, cap)) / 2.0;
         self.word(letter, [left, y - cap / 2.0], cap, INK);
-        side
     }
 
-    /// A word that shows on any map.
-    fn edged(&mut self, text: &str, at: [f32; 2], cap: f32) {
+    /// The circle around a button to hold. It fills from the top, clockwise.
+    /// `radius` is that of the middle of its line.
+    fn ring(&mut self, centre: [f32; 2], radius: f32, full: f32) {
+        let u = self.u;
+        let line = RING * u;
+        let edge = 1.2 * u;
+        self.canvas.ring(centre, radius, EDGE, line + 2.0 * edge);
+        self.canvas.ring(centre, radius, faint(WORD, RING_REST), line);
+        let steps = (full * RING_STEPS).ceil();
+        let at = |i: f32| {
+            let (sin, cos) = (std::f32::consts::TAU * (i / RING_STEPS).min(full)).sin_cos();
+            [centre[0] + radius * sin, centre[1] - radius * cos]
+        };
+        for i in 0..steps as usize {
+            // A little longer than its share: no gap on the outside.
+            self.canvas.line(at(i as f32), at(i as f32 + 1.15), PINK, line);
+        }
+    }
+
+    /// A word that shows on any map. `alpha` is how much of it shows.
+    fn edged(&mut self, text: &str, at: [f32; 2], cap: f32, alpha: f32) {
         let edge = OUTLINE * self.u;
         for d in [[-edge, -edge], [edge, -edge], [-edge, edge], [edge, edge]] {
-            self.word(text, [at[0] + d[0], at[1] + d[1]], cap, EDGE);
+            self.word(text, [at[0] + d[0], at[1] + d[1]], cap, faint(EDGE, alpha));
         }
-        self.word(text, at, cap, WORD);
+        self.word(text, at, cap, faint(WORD, alpha));
     }
 
     /// Words, each before its button, in the middle of the bottom of the
     /// screen.
-    fn hints(&mut self, screen: [f32; 2], shown: Shown, list: &[&str]) {
+    fn hints(&mut self, screen: [f32; 2], shown: Shown, list: &[Hint]) {
         let (u, cap) = (self.u, CAP * self.u);
-        let side = if shown == Shown::PadY { BUTTON } else { KEY } * u;
-        let wide = |pen: &Self, word: &str| pen.width(word, cap) + WORD_GAP * u + side;
-        let total: f32 = list.iter().map(|word| wide(self, word)).sum::<f32>() + PAIR_GAP * u * (list.len() - 1) as f32;
+        // A key is square: its circle goes around the corners.
+        let (side, across) = if shown == Shown::Pad { (BUTTON * u, BUTTON * u) } else { (KEY * u, KEY * u * 1.3) };
+        let radius = across / 2.0 + (RING_GAP + RING / 2.0) * u;
+        // What the circle takes on each side of the button.
+        let around = |hint: &Hint| if hint.ring.is_some() { radius + RING / 2.0 * u - side / 2.0 } else { 0.0 };
+        let wide = |pen: &Self, hint: &Hint| pen.width(hint.word, cap) + WORD_GAP * u + side + 2.0 * around(hint);
+        let total: f32 = list.iter().map(|hint| wide(self, hint)).sum::<f32>() + PAIR_GAP * u * (list.len() - 1) as f32;
         let mut x = (screen[0] - total) / 2.0;
         let y = screen[1] - HINTS * u;
-        for word in list {
-            self.edged(word, [x, y - cap / 2.0], cap);
-            let end = x + wide(self, word);
-            self.button(shown, end - side, y);
+        for hint in list {
+            self.edged(hint.word, [x, y - cap / 2.0], cap, 1.0);
+            let end = x + wide(self, hint);
+            let left = end - around(hint) - side;
+            if let Some(full) = hint.ring {
+                self.ring([left + side / 2.0, y], radius, full);
+            }
+            self.button(shown, hint.second, left, y);
             x = end + PAIR_GAP * u;
         }
     }
@@ -214,7 +281,17 @@ impl Pen<'_> {
 
 /// VISE's own font has few accents: capitals go without.
 fn plain(text: &str) -> String {
-    text.replace('É', "E")
+    text.replace('É', "E").replace('×', "x")
+}
+
+fn faint([r, g, b, a]: Colour, alpha: f32) -> Colour {
+    [r, g, b, a * alpha]
+}
+
+/// "×8", or "×2,5" for an odd speed from the settings.
+fn times(speed: f64, words: &Words) -> String {
+    let tenths = (speed * 10.0).round();
+    if speed < 10.0 && tenths % 10.0 != 0.0 { format!("×{:.1}", speed).replace('.', words.point) } else { format!("×{speed:.0}") }
 }
 
 fn pen(canvas: &mut dyn Canvas, screen: [f32; 2]) -> Pen<'_> {
@@ -223,22 +300,35 @@ fn pen(canvas: &mut dyn Canvas, screen: [f32; 2]) -> Pen<'_> {
 
 /// What the button does while the track is hidden.
 pub fn hint(canvas: &mut dyn Canvas, screen: [f32; 2], shown: Shown, words: &Words) {
-    pen(canvas, screen).hints(screen, shown, &[words.show]);
+    pen(canvas, screen).hints(screen, shown, &[tap(words.show)]);
 }
 
-/// Where the replay is, its speed, and the button. Between the game's list,
-/// on the left, and its own hints, on the right.
-pub fn bar(canvas: &mut dyn Canvas, screen: [f32; 2], player: &Player, shown: Shown, words: &Words) {
+/// Where the replay is, its speed while it changes, and the buttons. Between
+/// the game's list, on the left, and its own hints, on the right.
+pub fn bar(canvas: &mut dyn Canvas, screen: [f32; 2], player: &Player, shown: Shown, held: &Held, words: &Words) {
     let mut pen = pen(canvas, screen);
     let u = pen.u;
-    // The second hint is what holding the button does.
-    let hints: &[&str] = if player.playing {
-        &[words.pause, if player.faster() { words.hold_faster } else { words.hold_slower }]
+    // At the last speed the circle stays full: there is nothing more to wait for.
+    let full = |faster: bool, held: f32| if held > 0.0 && player.at_the_end(faster) { 1.0 } else { held };
+    let hold = |word, second, full| Hint { word, second, ring: Some(full) };
+    let hints: &[Hint] = if player.playing && held.two {
+        &[
+            tap(words.pause),
+            hold(words.slower, true, full(false, held.second)),
+            hold(words.faster, false, full(true, held.main)),
+        ]
+    } else if player.playing {
+        &[tap(words.pause), hold(words.speed, false, held.main)]
     } else if player.done {
-        &[words.hide]
+        &[tap(words.hide)]
     } else {
-        &[words.play, words.hold_hide]
+        &[tap(words.play), hold(words.hide, false, held.main)]
     };
+    if let Some((speed, alpha)) = player.told(held.now) {
+        let (text, cap) = (times(speed, words), SPEED_CAP * u);
+        let at = [(screen[0] - pen.width(&text, cap)) / 2.0, screen[1] - SPEED * u - cap];
+        pen.edged(&text, at, cap, alpha);
+    }
     let (left, right) = ((screen[0] - WIDTH * u) / 2.0, (screen[0] + WIDTH * u) / 2.0);
     // The game's slider: a pink part and a mark at its end, both on dark.
     let (y, high, edge) = (screen[1] - SLIDER * u, SLIDER_HEIGHT * u, 1.5 * u);
@@ -273,8 +363,14 @@ pub mod tests {
         Box::leak(Box::new(Atlas {
             size: [2048.0, 1024.0],
             fonts: vec![font(2.0), font(1.0)],
-            icons: HashMap::from([("btn_y".to_owned(), [500.0, 500.0, 40.0, 40.0])]),
+            icons: HashMap::from([("btn_y", 500.0), ("btn_x", 600.0)].map(|(name, x)| (name.to_owned(), [x, 500.0, 40.0, 40.0]))),
         }))
+    }
+
+    const TWO: Held = Held { main: 0.0, second: 0.0, two: true, now: 0.0 };
+
+    fn all(w: &Words) -> [&'static str; 7] {
+        [w.show, w.play, w.pause, w.hide, w.slower, w.faster, w.speed]
     }
 
     fn sheet(with: bool, f: impl FnOnce(&mut Sheet)) -> Sheet {
@@ -291,7 +387,7 @@ pub mod tests {
 
     #[test]
     fn the_hint_is_the_word_with_a_dark_edge_then_the_games_button_in_the_middle() {
-        let s = sheet(true, |s| hint(s, SCREEN, Shown::PadY, &FRENCH));
+        let s = sheet(true, |s| hint(s, SCREEN, Shown::Pad, &FRENCH));
         // TRAJET five times, then the button.
         assert_eq!(s.images.len(), 6 * 5 + 1);
         assert_eq!(s.images.iter().filter(|i| i.2 == EDGE).count(), 24);
@@ -318,32 +414,30 @@ pub mod tests {
         }
         // Every letter of the French words can be written.
         let font = letters().font(20.0).unwrap();
-        let Words { show, play, pause, hide, hold_faster, hold_slower, hold_hide } = FRENCH;
-        for text in [show, play, pause, hide, hold_faster, hold_slower, hold_hide] {
+        for text in all(&FRENCH).into_iter().chain(["×2,5"]) {
             assert!(text.chars().all(|c| font.letter(c).is_some()), "{text}");
         }
     }
 
     #[test]
     fn without_the_games_font_vises_own_writes_the_same_words() {
-        let s = sheet(false, |s| hint(s, SCREEN, Shown::PadY, &FRENCH));
+        let s = sheet(false, |s| hint(s, SCREEN, Shown::Pad, &FRENCH));
         assert_eq!((s.images.len(), s.discs.len()), (0, 2));
         assert_eq!((s.words("TRAJET"), s.words("Y")), (5, 1));
-        let s = sheet(false, |s| hint(s, SCREEN, Shown::KeyT, &FRENCH));
+        let s = sheet(false, |s| hint(s, SCREEN, Shown::Keys, &FRENCH));
         assert_eq!((s.rects.len(), s.words("T")), (1, 1));
     }
 
     #[test]
     fn the_bar_says_where_the_replay_is_and_stays_between_the_games_own_panels() {
         let mut p = player(true);
-        p.next_pace();
         p.at = 10.0;
-        let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::PadY, &FRENCH));
-        for word in ["PAUSE", "ACCELERER (MAINTENIR)"] {
+        let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::Pad, &TWO, &FRENCH));
+        for word in ["PAUSE", "RALENTIR", "ACCELERER"] {
             assert_eq!(s.words(word), 5, "{word}");
         }
-        assert_eq!(s.texts.len(), 12, "nothing else is written");
-        assert_eq!((s.words("Y"), s.words("MASQUER (MAINTENIR)")), (2, 0));
+        assert_eq!((s.words("Y"), s.words("X")), (2, 1));
+        assert_eq!(s.texts.len(), 18, "nothing else is written");
         // A quarter of the way.
         let [whole, done, _, mark] = s.rects[..] else { panic!("{:?}", s.rects) };
         assert_eq!((whole.1, done.1, mark.1), (SLIDER_BACK, PINK, PINK));
@@ -357,12 +451,11 @@ pub mod tests {
     fn a_game_in_another_language_than_french_gets_english() {
         let mut p = player(true);
         p.at = 10.0;
-        let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::PadY, &ENGLISH));
-        assert!(s.words("PAUSE") == 5 && s.words("SPEED UP (HOLD)") == 5);
+        let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::Pad, &TWO, &ENGLISH));
+        assert!(s.words("PAUSE") == 5 && s.words("SPEED UP") == 5);
         // The font of the game's hints has all of these letters.
-        let Words { show, play, pause, hide, hold_faster, hold_slower, hold_hide } = ENGLISH;
-        for word in [show, play, pause, hide, hold_faster, hold_slower, hold_hide] {
-            assert!(word.chars().all(|c| c.is_ascii_uppercase() || " ()".contains(c)), "{word}");
+        for word in all(&ENGLISH) {
+            assert!(word.chars().all(|c| c.is_ascii_uppercase() || c == ' '), "{word}");
         }
     }
 
@@ -371,20 +464,66 @@ pub mod tests {
         let mut p = player(true);
         p.at = 10.0;
         p.playing = false;
-        let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::KeyT, &FRENCH));
-        assert!(s.words("PAUSE") == 0 && s.words("LIRE") == 5 && s.words("MASQUER (MAINTENIR)") == 5);
+        let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::Keys, &TWO, &FRENCH));
+        assert!(s.words("PAUSE") == 0 && s.words("LIRE") == 5 && s.words("MASQUER") == 5);
         p.at = 40.0;
-        let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::KeyT, &FRENCH));
-        assert!(s.words("MASQUER (MAINTENIR)") == 5 && s.words("LIRE") == 5);
+        let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::Keys, &TWO, &FRENCH));
+        assert!(s.words("MASQUER") == 5 && s.words("LIRE") == 5);
         p.done = true;
-        let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::KeyT, &FRENCH));
-        assert!(s.words("MASQUER") == 5 && s.words("LIRE") == 0 && s.words("T") == 1);
+        let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::Keys, &TWO, &FRENCH));
+        assert!(s.words("MASQUER") == 5 && s.words("LIRE") == 0 && s.words("T") == 1 && s.rings.is_empty());
         // The mark stays inside the track at both ends.
         for at in [0.0, 40.0] {
             p.at = at;
-            let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::KeyT, &FRENCH));
+            let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::Keys, &TWO, &FRENCH));
             let (whole, mark) = (s.rects[0].0, s.rects[3].0);
             assert!(mark[0] >= whole[0] - 0.01 && mark[0] + mark[2] <= whole[0] + whole[2] + 0.01);
         }
+    }
+
+    #[test]
+    fn a_button_to_hold_has_a_circle_that_fills_from_the_top() {
+        let mut p = player(true);
+        p.at = 10.0;
+        let draw = |p: &Player, held: Held| sheet(true, |s| bar(s, SCREEN, p, Shown::Pad, &held, &ENGLISH));
+        let s = draw(&p, TWO);
+        assert_eq!((s.rings.len(), s.lines.len()), (4, 0), "slower and faster, each a dark edge and a line");
+        // The circles do not touch the words or the other buttons.
+        let buttons: Vec<[f32; 4]> = s.images.iter().filter(|i| i.1[1] == 500.0).map(|i| i.0).collect();
+        assert_eq!(buttons.len(), 3);
+        for ring in &s.rings {
+            let reach = ring.1 + (RING / 2.0 + 1.2) * SCREEN[1] / 1080.0;
+            let (left, right) = (ring.0[0] - reach, ring.0[0] + reach);
+            let clear = |x: f32, w: f32| x + w <= left || x >= right;
+            assert_eq!(buttons.iter().filter(|b| !clear(b[0], b[2])).count(), 1, "its own button");
+            assert!(s.images.iter().filter(|i| i.1[1] == 0.0).all(|i| clear(i.0[0] + 2.0, i.0[2] - 4.0)));
+        }
+        // Half way: from the top to the bottom, by the right.
+        let s = draw(&p, Held { main: 0.5, ..TWO });
+        let (first, last, centre) = (s.lines[0], *s.lines.last().unwrap(), s.rings[3].0);
+        assert_eq!(s.lines.len(), 20);
+        assert!((first.0[0] - centre[0]).abs() < 0.01 && first.0[1] < centre[1] && first.1[0] > centre[0]);
+        assert!((last.1[0] - centre[0]).abs() < 0.01 && last.1[1] > centre[1]);
+        assert!(s.lines.iter().all(|l| l.2 == PINK));
+        // Nothing slower than the first speed: full at once. Up: nothing.
+        assert_eq!(draw(&p, Held { second: 0.1, ..TWO }).lines.len(), 40);
+        // Without the second button, one for both ways.
+        let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::Pad, &Held { two: false, ..TWO }, &FRENCH));
+        assert_eq!((s.words("VITESSE"), s.words("RALENTIR"), s.words("X"), s.rings.len()), (5, 0, 0, 2));
+    }
+
+    #[test]
+    fn the_speed_shows_in_the_middle_while_it_changes_then_goes_away() {
+        let mut p = player(true);
+        p.at = 10.0;
+        let at = |p: &Player, now: f64, words: &Words| sheet(false, |s| bar(s, SCREEN, p, Shown::Pad, &Held { now, ..TWO }, words));
+        assert_eq!(at(&p, 0.0, &FRENCH).texts.len(), 18);
+        p.change(true, false, 1.0);
+        let s = at(&p, 1.1, &FRENCH);
+        assert_eq!(s.words("x2"), 5);
+        let place = s.texts.iter().find(|t| t.1 == "x2").unwrap().0;
+        assert!((place[0] - SCREEN[0] / 2.0).abs() < 40.0 && place[1] < s.rects[0].0[1]);
+        assert_eq!(at(&p, 2.6, &FRENCH).words("x2"), 0);
+        assert_eq!((times(2.5, &FRENCH), times(2.5, &ENGLISH), times(8.0, &FRENCH), times(237.4, &FRENCH)), ("×2,5".into(), "×2.5".into(), "×8".into(), "×237".into()));
     }
 }

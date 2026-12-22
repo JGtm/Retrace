@@ -111,6 +111,18 @@ impl Tail {
     }
 }
 
+/// The buttons, as they are now.
+#[derive(Clone, Copy)]
+pub struct Input {
+    /// Y or T.
+    pub main: bool,
+    /// X or G.
+    pub second: bool,
+    /// The second one can be used. If not, the first does without it.
+    pub two: bool,
+    pub shown: Shown,
+}
+
 /// What the map cost, for the journal.
 #[derive(Default)]
 struct Cost {
@@ -131,6 +143,7 @@ pub struct Display {
     /// When the map was last seen, while it is open.
     seen: Option<f64>,
     button: Button,
+    second: Button,
     /// The replay was running when the button went down: what a press means
     /// must not change when the replay ends during it.
     moving: bool,
@@ -158,6 +171,7 @@ impl Display {
             warned: false,
             seen: None,
             button: Button::default(),
+            second: Button::default(),
             moving: false,
             shown: None,
             step: STEP,
@@ -167,8 +181,8 @@ impl Display {
         }
     }
 
-    /// One frame at `now` seconds. `button` says whether the button is
-    /// down and how to draw it; it is called while the map is open. `tail`
+    /// One frame at `now` seconds. `input` says whether the buttons are
+    /// down and how to draw them; it is called while the map is open. `tail`
     /// gives access to the last positions; it is called when the track is
     /// shown. Returns a line for the journal.
     pub fn frame(
@@ -177,7 +191,7 @@ impl Display {
         now: f64,
         screen: [f32; 2],
         canvas: &mut dyn Canvas,
-        button: &dyn Fn() -> (bool, Shown),
+        input: &dyn Fn() -> Input,
         tail: impl Fn(&mut dyn FnMut(&Tail)),
     ) -> Option<String> {
         self.reglages.refresh(&self.settings_file, (now * 1000.0) as u64);
@@ -208,21 +222,31 @@ impl Display {
         }
         let dt = now - self.seen.replace(now).unwrap_or(now);
         self.delay.push(now, view);
-        let (down, shown) = button();
+        let input = input();
+        let down = input.main;
         let press = self.button.update(down, now);
+        // The second one is the game's own, but for the time of the replay.
+        let playing = self.shown.as_ref().is_some_and(|(_, player)| player.playing);
+        let second = if playing {
+            self.second.update(input.second, now)
+        } else {
+            self.second = Button::default();
+            Press::None
+        };
         match (&mut self.shown, press) {
             (None, Press::Short) => line = Some(self.show(settings, now, view.centre[2], tail)),
-            // Held during the replay: faster, or slower the time after; it stays so. Held while it stands still: hidden.
+            // Held during the replay: faster, and it stays so. Held while it stands still: hidden.
             (Some(_), Press::Long) if !self.moving => {
                 self.shown = None;
                 line = Some("trajet masque".to_owned());
             }
             (Some((_, player)), _) => {
-                if !down {
-                    player.let_go();
+                if !down && !input.second {
+                    player.let_go(now);
                 }
-                if press == Press::Long && player.playing {
-                    player.next_pace();
+                let changed = player.playing && (press == Press::Long || second == Press::Long && !down);
+                if changed {
+                    player.change(press == Press::Long, !input.two, now);
                 }
                 player.advance(dt);
                 if press != Press::None && self.moving && !player.playing {
@@ -233,7 +257,7 @@ impl Display {
                 } else if press == Press::Short {
                     player.play_or_pause();
                     line = Some(if player.playing { "lecture" } else { "pause" }.to_owned());
-                } else if press == Press::Long {
+                } else if changed {
                     line = Some(format!("vitesse x{:.1}", player.speed()));
                 }
             }
@@ -245,16 +269,29 @@ impl Display {
         let view = self.delay.view(now)?;
         let words = if self.french { &barre::FRENCH } else { &barre::ENGLISH };
         let Some((spots, player)) = &self.shown else {
-            barre::hint(canvas, screen, shown, words);
+            barre::hint(canvas, screen, input.shown, words);
             return line;
         };
         let mut scene = Scene { view, screen, step: self.step, edged: self.edged, canvas };
         let shapes = scene.replay(spots, &player.replay, player.at);
         self.edged = scene.edged;
-        barre::bar(canvas, screen, player, shown, words);
+        // A press the end of the replay came during does nothing more.
+        let main = if self.moving && !player.playing { 0.0 } else { self.button.held(now) };
+        let held = barre::Held { main, second: self.second.held(now), two: input.two, now };
+        barre::bar(canvas, screen, player, input.shown, &held, words);
         self.step = next_step(self.step, shapes);
         self.cost.shapes = self.cost.shapes.max(shapes);
         line
+    }
+
+    /// Whether the track is on the map.
+    pub fn track_shown(&self) -> bool {
+        self.shown.is_some()
+    }
+
+    /// Whether a press of the second button is for the replay, not for the game.
+    pub fn keeps_second(&self) -> bool {
+        self.shown.as_ref().is_some_and(|(_, player)| player.playing)
     }
 
     /// How long the last frame took, in seconds.
@@ -312,6 +349,7 @@ impl Display {
         self.delay.clear();
         self.shown = None;
         self.button = Button::default();
+        self.second = Button::default();
         let c = std::mem::take(&mut self.cost);
         Some(format!(
             "carte fermee : {} images, {:.2} ms en moyenne, {:.2} ms au pire, {} formes au plus",
@@ -365,8 +403,14 @@ mod tests {
 
     fn press(d: &mut Display, g: &Fake, now: f64, tail: &Tail, down: bool) -> (Sheet, Option<String>) {
         let mut sheet = Sheet::default();
-        let line = d.frame(g, now, SCREEN, &mut sheet, &|| (down, Shown::PadY), |f| f(tail));
+        let line = d.frame(g, now, SCREEN, &mut sheet, &|| Input { main: down, second: false, two: true, shown: Shown::Pad }, |f| f(tail));
         (sheet, line)
+    }
+
+    /// One frame with the second button.
+    fn second(d: &mut Display, g: &Fake, now: f64, down: bool) -> Option<String> {
+        let input = Input { main: false, second: down, two: true, shown: Shown::Pad };
+        d.frame(g, now, SCREEN, &mut Sheet::default(), &|| input, |f| f(&Tail::default()))
     }
 
     fn frame(d: &mut Display, g: &Fake, now: f64, tail: &Tail) -> (Sheet, Option<String>) {
@@ -434,10 +478,15 @@ mod tests {
         assert!(line.is_none() && d.shown.is_some(), "let go: neither paused nor hidden");
         assert_eq!(place(&sheet), from + 10.0);
         assert_eq!(place(&frame(&mut d, &g, 109.0, &none).0), from + 16.0, "let go: still as fast");
-        // Held again: slower.
-        press(&mut d, &g, 109.02, &none, true);
-        assert_eq!(press(&mut d, &g, 109.45, &none, true).1.unwrap(), "vitesse x1.0");
-        frame(&mut d, &g, 109.5, &none);
+        // The other one: slower. A short press of it does nothing.
+        assert!(second(&mut d, &g, 109.02, true).is_none());
+        assert_eq!(second(&mut d, &g, 109.45, true).unwrap(), "vitesse x1.0");
+        assert!(second(&mut d, &g, 109.5, false).is_none());
+        let before = d.shown.as_ref().unwrap().1.at;
+        second(&mut d, &g, 109.52, true);
+        assert!(second(&mut d, &g, 109.55, false).is_none());
+        let (_, player) = d.shown.as_ref().unwrap();
+        assert!(player.playing && player.speed() == 1.0 && (player.at - before - 0.05).abs() < 0.001);
         // Held up to the end: the whole track stays on screen.
         press(&mut d, &g, 109.6, &none, true);
         for i in 0..11 {
@@ -454,6 +503,39 @@ mod tests {
         assert!(track(&sheet, BLUE).is_empty());
         press(&mut d, &g, 116.9, &none, true);
         assert!(frame(&mut d, &g, 117.0, &none).1.is_none() && d.shown.is_none());
+    }
+
+    #[test]
+    fn the_second_button_is_kept_from_the_game_during_the_replay_only() {
+        let f = Folder::new("second", "trajet_vitesse = 1\n", &[(0.0, 0), (100.0, 10_000)]);
+        let (g, none) = (game(), Tail::default());
+        let mut d = Display::new(f.0.clone());
+        frame(&mut d, &g, 1.0, &none);
+        assert!(second(&mut d, &g, 1.1, true).is_none() && !d.keeps_second() && !d.track_shown());
+        tap(&mut d, &g, 1.5, &none);
+        assert!(d.track_shown() && !d.keeps_second());
+        // Down since before the replay: it does nothing here until it is up.
+        second(&mut d, &g, 1.6, true);
+        assert!(!d.keeps_second());
+        assert_eq!(tap(&mut d, &g, 2.0, &none).1.unwrap(), "lecture");
+        assert!(d.keeps_second());
+        // Held when the end comes: nothing more happens.
+        for i in 0..18 {
+            frame(&mut d, &g, 2.5 + f64::from(i) * 0.5, &none);
+        }
+        second(&mut d, &g, 11.8, true);
+        assert!(second(&mut d, &g, 12.05, true).is_none());
+        assert!(d.shown.as_ref().is_some_and(|(_, p)| !p.playing) && !d.keeps_second());
+        assert!(second(&mut d, &g, 12.6, true).is_none());
+        assert!(second(&mut d, &g, 12.7, false).is_none());
+        assert!(d.shown.as_ref().is_some_and(|(_, p)| p.whole()));
+        // The map closes during a replay: the game has it back.
+        tap(&mut d, &g, 13.0, &none);
+        tap(&mut d, &g, 13.5, &none);
+        assert_eq!(tap(&mut d, &g, 14.0, &none).1.unwrap(), "lecture");
+        g.open(false);
+        frame(&mut d, &g, 14.1, &none);
+        assert!(!d.keeps_second());
     }
 
     #[test]
@@ -492,7 +574,7 @@ mod tests {
         let (sheet, _) = tap(&mut d, &g, 1.5, &none);
         assert_eq!(sheet.words("PAUSE"), 5, "the option plays at once");
         d.french = true;
-        assert_eq!(frame(&mut d, &g, 1.55, &none).0.words("ACCELERER (MAINTENIR)"), 5);
+        assert_eq!(frame(&mut d, &g, 1.55, &none).0.words("ACCELERER"), 5);
         g.open(false);
         assert!(frame(&mut d, &g, 1.6, &none).1.unwrap().starts_with("carte fermee"));
         g.open(true);

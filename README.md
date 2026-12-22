@@ -27,8 +27,13 @@ Open the map. The hint at the bottom of the screen shows the button.
 | Button | What it does |
 |---|---|
 | Y on a controller (Triangle), or T on the keyboard | Shows the whole route, then plays or pauses it. Once the replay is over, hides it |
-| Hold it during the replay | Faster, step by step, up to 8 times. Let go at the speed you want: it stays. Hold it again to go slower, down to half speed. The hint always says which way it goes next |
+| Hold it during the replay | Faster, by small steps then bigger ones. The speed shows on screen: let go at the one you want, it stays |
 | Hold it the rest of the time | Hides the route |
+| Hold X on a controller (Square), or G on the keyboard, during the replay | Slower, down to the speed of the game |
+
+A circle around a button means that it is to be held. It fills up to the next step.
+
+On a controller, X is kept from the game only while the replay runs. When it is paused or over, X places a marker as usual.
 
 The words on the map are in French when the game is in French, and in English in any other language.
 
