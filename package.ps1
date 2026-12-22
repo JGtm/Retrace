@@ -1,0 +1,16 @@
+# Builds the mod and makes release\Retrace-<version>.zip. Installs nothing.
+$ErrorActionPreference = 'Stop'
+Set-Location $PSScriptRoot
+if ((Get-Content 'carte\Cargo.toml' -Raw) -notmatch '(?m)^version = "(\d+\.\d+\.\d+)"') { throw 'Version not found' }
+$name = "Retrace-$($Matches[1])"
+cargo build --release --locked
+if ($LASTEXITCODE) { throw 'Build failed' }
+$dir = "release\$name"
+if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+New-Item -ItemType Directory -Force "$dir\mods", "$dir\plugins", "$dir\optional" | Out-Null
+Copy-Item 'target\release\retrace.dll' "$dir\mods\Retrace.asi"
+Copy-Item 'target\release\RetraceMap.dll' "$dir\plugins\RetraceMap.asi"
+Copy-Item 'menu\ReglagesMods-retrace.en.ini' "$dir\optional\ReglagesMods.ini"
+Copy-Item 'README.md', 'LICENSE', 'LICENCES-TIERCES.md' $dir
+Compress-Archive -Path "$dir\*" -DestinationPath "release\$name.zip" -Force
+Get-FileHash "release\$name.zip" -Algorithm SHA256 | Select-Object Hash, Path | Format-List

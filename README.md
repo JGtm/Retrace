@@ -37,24 +37,16 @@ The words on the map are in French when the game is in French, and in English in
 - GTA VI 1.0.2.1 with VODKA. On any other version of the game, nothing is drawn.
 - ViceHook 0.9.0 for the recorder, and VISE 0.9.5 or later for the map.
 - An Xbox controller or a compatible one, or a keyboard. A PlayStation controller must show up as an Xbox one (Steam, DS4Windows).
-- To build it: Rust (target `x86_64-pc-windows-msvc`) and the Visual Studio C++ Build Tools.
 
-## Build and install
+## Install
 
-```powershell
-cargo test --release
-cargo build --release
-```
+Download the zip from the [releases](https://github.com/JGtm/Retrace/releases). With the game closed:
 
-Then, with the game closed:
-
-1. Copy `target\release\retrace.dll` to the `mods` folder and name it `Retrace.asi`.
-2. Copy `target\release\RetraceMap.dll` to the `plugins` folder and name it `RetraceMap.asi`.
-3. In `vise.ini`, add `overlay_init_delay_ms = 0`. Without it, the words on the map are not in the game's font. If the game
+1. Copy the zip's `mods` and `plugins` folders next to `vodka.exe`. They add `mods\Retrace.asi` and `plugins\RetraceMap.asi`.
+2. In `vise.ini`, add `overlay_init_delay_ms = 0`. Without it, the words on the map are not in the game's font. If the game
    hangs when it starts, remove that line.
-4. Optional: add `menu\ReglagesMods-retrace.ini` to `mods\ReglagesMods.ini` to change the settings below.
-5. Optional: with the Native Settings mod, add `menu\NativeSettings-retrace.en.xml` to `mods\NativeSettings.xml` to change
-   them from the game's menu (`menu\NativeSettings-retrace.xml` is the same in French).
+
+There is nothing else to set. To remove the mod, delete those two files.
 
 Your route is saved in `mods\Retrace.trk`. Delete that file to start again from nothing.
 
@@ -62,7 +54,9 @@ If something goes wrong, look for `[Retrace]` in `mods\ViceHook.log` and `[Retra
 
 ## Settings
 
-They go in `mods\ReglagesMods.ini`. Their names are in French: the mod was first called Trajet.
+Optional. Copy `optional\ReglagesMods.ini` from the zip to the `mods` folder and edit it with a text editor. If you already
+have that file, add the lines to it instead. The mod reads it again within 2 seconds. The names are in French: the mod was
+first called Trajet.
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -99,7 +93,20 @@ They go in `mods\ReglagesMods.ini`. Their names are in French: the mod was first
 - **Placed on the map.** Each point is drawn at its real altitude. The view of the map is read from the game's memory.
 - **File format.** Described at the top of `enregistreur/src/track.rs`: a 32-byte header, then 14 bytes per point.
 
+## Build
+
+Rust (target `x86_64-pc-windows-msvc`) and the Visual Studio C++ Build Tools.
+
+```powershell
+cargo test --release
+.\package.ps1
+```
+
+`package.ps1` builds the mod and makes the zip. The `menu\NativeSettings-retrace*.xml` files are for a modified Native
+Settings that is not public. Do not add them to the original one: it does not know this settings file and rejects them.
+
 ## Licence
 
 MIT. The maths of the map's view come from Leonida-Map-Tracker, and the measurements of the game's interface come from VISE:
-see `LICENCES-TIERCES.md`. There is no file from the game in this repository.
+see `LICENCES-TIERCES.md`. There is no file from the game in this repository. Fan-made, not affiliated with
+Rockstar Games or Take-Two Interactive.

@@ -460,7 +460,7 @@ pub unsafe extern "C" fn vise_plugin_init(host: *const HostHeader, info: *mut Pl
             abi_minor: 8,
             name: view("RetraceMap"),
             version: view(env!("CARGO_PKG_VERSION")),
-            author: view("local"),
+            author: view("JGtm"),
         };
     }
     HOST.store(host as usize, Ordering::Release);
