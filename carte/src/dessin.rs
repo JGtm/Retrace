@@ -4,6 +4,7 @@ use crate::barre::Atlas;
 use crate::cadrage::{Clip, NEAR, View};
 use crate::lecture::{Replay, Spot, Step};
 use crate::track::Mode;
+use crate::voile::Veil;
 
 pub type Colour = [f32; 4];
 
@@ -24,28 +25,39 @@ pub trait Canvas {
 }
 
 /// The way still to go, and the whole line when nothing is replayed.
-pub const BRIGHT: Colour = [0.15, 0.9, 1.0, 0.95];
-/// The way already replayed.
-pub const FADED: Colour = [0.6, 0.72, 0.78, 0.38];
+pub const BRIGHT: Colour = [0.15, 0.9, 1.0, 1.0];
+/// The way already replayed: the same blue, see-through, without an edge
+/// (it would show under the line). `Veil` draws each place once.
+pub const FADED: Colour = [0.15, 0.9, 1.0, 0.45];
+/// The dark edge of the line, the colour of the game's panels.
+pub const EDGE: Colour = [0.125, 0.125, 0.173, 1.0];
 const FIGURE: Colour = [1.0, 0.95, 0.8, 1.0];
 const DEATH: Colour = [1.0, 0.2, 0.15, 1.0];
 const BLACK: Colour = [0.0, 0.0, 0.0, 0.85];
 
-const LINE: f32 = 3.0;
+/// On a screen 1080 high, like all sizes here but STEP.
+const LINE: f32 = 3.6;
+/// On each side of the line.
+const EDGE_WIDTH: f32 = 1.1;
+/// The cosine of a turn sharp enough to show a notch between two segments.
+const SHARP: f32 = 0.9;
 /// A point closer than this to the last one drawn is skipped, in pixels:
 /// from afar, thousands of points fall on the same few pixels.
 pub const STEP: f32 = 1.5;
 const STEP_MAX: f32 = 12.0;
-/// Segments per frame VISE draws without slowing the game (20 000 took 5 to
-/// 7 ms on 21/12/2026).
-const SEGMENTS_MAX: usize = 20_000;
+/// Lines and dots per frame VISE draws without slowing the game (20 000
+/// lines took 5 to 7 ms on 21/12/2026).
+const SHAPES_MAX: usize = 20_000;
+/// The edge doubles the shapes. It goes above the first number of shapes and
+/// comes back below the second: at the limit it does not blink.
+const EDGE_MAX: (usize, usize) = (SHAPES_MAX, SHAPES_MAX * 3 / 4);
 
 /// The step for the next frame: longer when too much was drawn, as a history
 /// of tens of hours seen whole, and back when there is room.
 pub fn next_step(step: f32, drawn: usize) -> f32 {
-    if drawn > SEGMENTS_MAX {
+    if drawn > SHAPES_MAX {
         (step * 1.5).min(STEP_MAX)
-    } else if drawn < SEGMENTS_MAX / 4 {
+    } else if drawn < SHAPES_MAX / 4 {
         (step / 1.5).max(STEP)
     } else {
         step
@@ -60,6 +72,8 @@ pub struct Scene<'a> {
     pub screen: [f32; 2],
     /// Shortest segment drawn, in pixels: STEP, or more (`next_step`).
     pub step: f32,
+    /// The line has its edge: from one frame to the next, see EDGE_MAX.
+    pub edged: bool,
     pub canvas: &'a mut dyn Canvas,
 }
 
@@ -84,16 +98,40 @@ fn cut(a: [f32; 2], b: [f32; 2], screen: [f32; 2]) -> Option<([f32; 2], [f32; 2]
     (from <= to).then(|| (at(from), at(to)))
 }
 
+/// A segment on the screen, in pixels.
+pub type Stroke = ([f32; 2], [f32; 2]);
+
+/// Where dots round the line: at both ends of each stretch, and at the sharp
+/// turns, where two wide segments leave a notch.
+fn dots(strokes: &[Stroke]) -> Vec<[f32; 2]> {
+    let mut dots = Vec::new();
+    let mut before: Option<Stroke> = None;
+    for &(a, b) in strokes {
+        match before {
+            Some((from, to)) if to == a => {
+                let (u, v) = ([to[0] - from[0], to[1] - from[1]], [b[0] - a[0], b[1] - a[1]]);
+                if u[0] * v[0] + u[1] * v[1] < SHARP * u[0].hypot(u[1]) * v[0].hypot(v[1]) {
+                    dots.push(a);
+                }
+            }
+            _ => dots.extend(before.map(|s| s.1).into_iter().chain([a])),
+        }
+        before = Some((a, b));
+    }
+    dots.extend(before.map(|s| s.1));
+    dots
+}
+
 impl Scene<'_> {
-    /// Draws a line through points; each says whether it is linked to the one
-    /// before. Returns how many segments were drawn.
-    pub fn path(&mut self, points: impl Iterator<Item = ([f32; 3], bool)>, colour: Colour) -> usize {
-        let mut drawn = 0;
-        let mut last: Option<Clip> = None;
-        for (at, linked) in points {
-            let here = self.view.clip(at, self.screen);
-            let Some(before) = last.filter(|_| linked) else {
-                last = Some(here);
+    /// The line through the spots, and the two spots each segment joins.
+    fn strokes(&self, spots: &[Spot]) -> (Vec<Stroke>, Vec<(usize, usize)>) {
+        let mut strokes = Vec::new();
+        let mut joins = Vec::new();
+        let mut last: Option<(Clip, usize)> = None;
+        for (i, spot) in spots.iter().enumerate() {
+            let here = self.view.clip(spot.at, self.screen);
+            let Some((before, start)) = last.filter(|_| spot.linked()) else {
+                last = Some((here, i));
                 continue;
             };
             // The part behind the camera is cut off.
@@ -103,33 +141,88 @@ impl Scene<'_> {
                 (true, false) => (before, before.towards(here, k)),
                 (false, true) => (before.towards(here, k), here),
                 (false, false) => {
-                    last = Some(here);
+                    last = Some((here, i));
                     continue;
                 }
             };
             let (Some(a), Some(b)) = (a.pixel(), b.pixel()) else {
-                last = Some(here);
+                last = Some((here, i));
                 continue;
             };
             if (b[0] - a[0]).hypot(b[1] - a[1]) < self.step {
                 continue; // `last` stays: small steps add up until they show
             }
-            last = Some(here);
-            if let Some((a, b)) = cut(a, b, self.screen) {
-                self.canvas.line(a, b, colour, LINE);
-                drawn += 1;
+            last = Some((here, i));
+            if let Some(stroke) = cut(a, b, self.screen) {
+                strokes.push(stroke);
+                joins.push((start, i));
             }
         }
-        drawn
+        (strokes, joins)
+    }
+
+    /// The line cut in two where the replay is: past the spot `from`, at
+    /// `here` on the screen. The whole line is made first, then cut: the rest
+    /// does not change shape as the figure moves on, and both parts end
+    /// exactly under it.
+    fn split(&self, spots: &[Spot], from: usize, here: Option<[f32; 2]>) -> (Vec<Stroke>, Vec<Stroke>) {
+        let (mut done, joins) = self.strokes(spots);
+        let mut to_go = done.split_off(joins.partition_point(|j| j.1 <= from));
+        if let Some(&(start, _)) = joins.get(done.len())
+            && start <= from
+            && let (Some(here), Some(first)) = (here, to_go.first_mut())
+        {
+            let edge = |i: usize| (-MARGIN..=self.screen[i] + MARGIN).contains(&here[i]);
+            if !(edge(0) && edge(1)) {
+                // The figure is off the screen, on one side or the other of what shows.
+                let (a, b) = *first;
+                let past = (0..2).map(|i| (here[i] - b[i]) * (b[i] - a[i])).sum::<f32>() >= 0.0;
+                if past {
+                    done.push(to_go.remove(0));
+                }
+                return (done, to_go);
+            }
+            let before = (first.0, here);
+            first.0 = here;
+            if before.0 != before.1 {
+                done.push(before);
+            }
+            if first.0 == first.1 {
+                to_go.remove(0);
+            }
+        }
+        (done, to_go)
+    }
+
+    /// Draws the bright line. The whole edge goes under the whole line: at a
+    /// crossing, or on a road taken twice, no edge cuts the line. `others`
+    /// is how many shapes the rest takes: too much goes without the edge.
+    /// Returns how many shapes were drawn.
+    fn ink(&mut self, strokes: &[Stroke], others: usize) -> usize {
+        let u = self.unit();
+        let dots = dots(strokes);
+        let shapes = strokes.len() + dots.len();
+        self.edged = (others + shapes) * 2 <= if self.edged { EDGE_MAX.0 } else { EDGE_MAX.1 };
+        let edge = self.edged.then_some((EDGE, LINE + EDGE_WIDTH * 2.0));
+        for (colour, width) in edge.into_iter().chain([(BRIGHT, LINE)]) {
+            for &(a, b) in strokes {
+                self.canvas.line(a, b, colour, width * u);
+            }
+            for &at in &dots {
+                self.canvas.disc(at, width * u / 2.0, colour);
+            }
+        }
+        if self.edged { shapes * 2 } else { shapes }
     }
 
     /// The whole track, bright.
     pub fn whole(&mut self, spots: &[Spot]) -> usize {
-        self.path(spots.iter().map(|s| (s.at, s.linked())), BRIGHT)
+        let (line, _) = self.strokes(spots);
+        self.ink(&line, 0)
     }
 
     /// The track with the replay `t` seconds after its start. Returns how
-    /// many segments were drawn.
+    /// many shapes were drawn.
     pub fn replay(&mut self, spots: &[Spot], replay: &Replay, t: f64) -> usize {
         let step = replay.at(spots, t);
         let (from, here) = match step {
@@ -137,9 +230,14 @@ impl Scene<'_> {
             Step::Move { from, at, .. } => (from, Some(at)),
             Step::Jump { from, .. } => (from, None),
         };
-        let link = |s: &Spot| (s.at, s.linked());
-        let mut drawn = self.path(spots[..=from].iter().map(link).chain(here.map(|at| (at, true))), FADED);
-        drawn += self.path(here.map(|at| (at, false)).into_iter().chain(spots[from + 1..].iter().map(link)), BRIGHT);
+        let here = here.and_then(|at| self.view.clip(at, self.screen).pixel());
+        let (done, to_go) = self.split(spots, from, here);
+        let width = LINE * self.unit();
+        for (a, b) in Veil::new(self.screen, MARGIN, width).add(&done) {
+            self.canvas.line(a, b, FADED, width);
+        }
+        // On top: a road taken again later stays bright until the last time.
+        let drawn = done.len() + self.ink(&to_go, done.len());
         match step {
             Step::Move { at, mode, .. } => {
                 if let Some(p) = self.view.clip(at, self.screen).pixel() {
@@ -194,7 +292,11 @@ impl Scene<'_> {
             return;
         }
         let at = |x: f32, y: f32| [p[0] + x * u, p[1] - y * u];
-        self.canvas.disc(p, 7.0 * u, [BRIGHT[0], BRIGHT[1], BRIGHT[2], 0.55]);
+        // The two parts of the line meet under this base: nothing shows through.
+        // Up to the ring when there is one, so no sliver of line shows in between.
+        let base = if mode.on_foot() { 7.0 } else { 8.9 };
+        self.canvas.disc(p, (base + EDGE_WIDTH) * u, EDGE);
+        self.canvas.disc(p, base * u, BRIGHT);
         if !mode.on_foot() {
             self.canvas.ring(p, 11.0 * u, colour, 2.5 * u); // on wheels, on water or in the air
         }
@@ -277,6 +379,10 @@ pub mod tests {
         pub fn words(&self, word: &str) -> usize {
             self.texts.iter().filter(|t| t.1 == word).count()
         }
+        /// Where the dots of a colour are, from the left.
+        pub fn dots(&self, colour: Colour) -> Vec<f32> {
+            self.discs.iter().filter(|d| d.1 == colour).map(|d| d.0[0]).collect()
+        }
         pub fn of(&self, colour: Colour) -> Vec<([f32; 2], [f32; 2])> {
             let round = |p: [f32; 2]| p.map(|v| (v * 100.0).round() / 100.0);
             self.lines.iter().filter(|l| l.2 == colour).map(|l| (round(l.0), round(l.1))).collect()
@@ -292,15 +398,16 @@ pub mod tests {
     /// One pixel per metre, (0, 0) in the middle of the screen.
     fn draw(f: impl FnOnce(&mut Scene)) -> Sheet {
         let mut sheet = Sheet::default();
-        f(&mut Scene { view: flat(0.0), screen: SCREEN, step: STEP, canvas: &mut sheet });
+        f(&mut Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, canvas: &mut sheet });
         sheet
     }
 
     #[test]
     fn the_whole_line_is_bright_and_stops_at_breaks() {
         let s = [spot(0.0, 0, BREAK), spot(100.0, 1, 0), spot(300.0, 2, BREAK), spot(400.0, 3, 0)];
-        let sheet = draw(|scene| assert_eq!(scene.whole(&s), 2));
+        let sheet = draw(|scene| { scene.whole(&s); });
         assert_eq!(sheet.of(BRIGHT), [([960.0, 600.0], [1060.0, 600.0]), ([1260.0, 600.0], [1360.0, 600.0])]);
+        assert_eq!(sheet.dots(BRIGHT), [960.0, 1060.0, 1260.0, 1360.0], "round at both ends");
     }
 
     #[test]
@@ -325,7 +432,7 @@ pub mod tests {
         let mut drawn = Vec::new();
         for _ in 0..12 {
             let mut sheet = Sheet::default();
-            drawn.push(Scene { view: flat(0.0), screen: SCREEN, step, canvas: &mut sheet }.whole(&s));
+            drawn.push(Scene { view: flat(0.0), screen: SCREEN, step, edged: true, canvas: &mut sheet }.whole(&s));
             step = next_step(step, drawn[drawn.len() - 1]);
         }
         assert!(drawn[0] > 190_000 && drawn[11] <= 40_000, "{drawn:?}");
@@ -336,7 +443,7 @@ pub mod tests {
     #[test]
     fn lines_are_cut_at_the_edges_and_those_outside_left_out() {
         let s = [spot(-1e7, 0, BREAK), spot(0.0, 1, 0), spot(5000.0, 2, 0), spot(6000.0, 3, 0)];
-        let sheet = draw(|scene| assert_eq!(scene.whole(&s), 2));
+        let sheet = draw(|scene| { scene.whole(&s); });
         assert_eq!(sheet.of(BRIGHT), [([-40.0, 600.0], [960.0, 600.0]), ([960.0, 600.0], [1960.0, 600.0])]);
     }
 
@@ -346,8 +453,8 @@ pub mod tests {
         view.m[3] = -0.01; // the camera's plane is 100 m to the right
         let mut sheet = Sheet::default();
         let s = [spot(0.0, 0, BREAK), spot(200.0, 1, 0), spot(300.0, 2, 0)];
-        let drawn = Scene { view, screen: SCREEN, step: STEP, canvas: &mut sheet }.whole(&s);
-        assert_eq!(drawn, 1);
+        Scene { view, screen: SCREEN, step: STEP, edged: true, canvas: &mut sheet }.whole(&s);
+        assert_eq!(sheet.of(BRIGHT).len(), 1);
         assert!(sheet.lines.iter().all(|l| l.0.iter().chain(&l.1).all(|v| v.is_finite() && v.abs() < 3000.0)));
     }
 
@@ -358,10 +465,104 @@ pub mod tests {
         let sheet = draw(|scene| { scene.replay(&s, &r, 5.0); });
         assert_eq!(sheet.of(FADED), [([960.0, 600.0], [1010.0, 600.0])]);
         assert_eq!(sheet.of(BRIGHT), [([1010.0, 600.0], [1060.0, 600.0]), ([1060.0, 600.0], [1260.0, 600.0])]);
-        assert_eq!(sheet.discs[0].0.map(f32::round), [1010.0, 600.0], "the figure stands where the colours meet");
+        assert!(sheet.discs.iter().any(|d| d.1 == FIGURE && d.0[0].round() == 1010.0), "the figure stands where the colours meet");
         // At the end everything is bright again and the figure is gone.
         let sheet = draw(|scene| { scene.replay(&s, &r, 20.0); });
-        assert!(sheet.of(FADED).is_empty() && sheet.discs.is_empty());
+        assert!(sheet.of(FADED).is_empty() && !sheet.discs.iter().any(|d| d.1 == FIGURE));
+    }
+
+    #[test]
+    fn the_way_done_is_under_the_edge_and_the_edge_under_the_line() {
+        // Two roads that cross, the second half replayed.
+        let up = |y: f32, t: u64, flags: u8| Spot { at: [50.0, y, 0.0], t, mode: Mode::Car, flags };
+        let s = [spot(0.0, 0, BREAK), spot(100.0, 10_000, 0), up(-50.0, 10_000, BREAK), up(50.0, 20_000, 0)];
+        let r = Replay::new(&s, Some(1.0));
+        let sheet = draw(|scene| { scene.replay(&s, &r, 5.0); });
+        let place = |c: Colour| {
+            let at: Vec<usize> = (0..sheet.lines.len()).filter(|&i| sheet.lines[i].2 == c).collect();
+            (at[0], at[at.len() - 1])
+        };
+        assert!(place(FADED).1 < place(EDGE).0 && place(EDGE).1 < place(BRIGHT).0);
+        assert_eq!((BRIGHT[3], EDGE[3]), (1.0, 1.0), "nothing adds up where lines cross");
+        assert_eq!(sheet.of(EDGE), sheet.of(BRIGHT));
+    }
+
+    #[test]
+    fn both_parts_meet_at_the_figure_and_the_rest_keeps_its_shape() {
+        // A winding road of small steps, seen from so far that points are skipped.
+        let s: Vec<Spot> = (0..400_u64)
+            .map(|i| Spot { at: [i as f32 - 200.0, (i as f32 * 0.07).sin() * 30.0, 0.0], t: i * 1000, mode: Mode::Car, flags: 0 })
+            .collect();
+        let r = Replay::new(&s, Some(1.0));
+        for step in [STEP, STEP_MAX] {
+            let mut sheet = Sheet::default();
+            let scene = Scene { view: flat(0.0), screen: SCREEN, step, edged: true, canvas: &mut sheet };
+            let whole = scene.strokes(&s).0;
+            for i in 1..200 {
+                let Step::Move { from, at, .. } = r.at(&s, i as f64 * 1.93) else { panic!("not moving") };
+                let here = scene.view.clip(at, SCREEN).pixel().unwrap();
+                let (done, to_go) = scene.split(&s, from, Some(here));
+                // No hole: each part goes on from the one before, up to the figure and from it.
+                let all: Vec<Stroke> = done.iter().chain(&to_go).copied().collect();
+                assert!(all.windows(2).all(|w| w[0].1 == w[1].0));
+                if to_go.is_empty() {
+                    continue; // the last few pixels
+                }
+                assert_eq!((done.last().unwrap().1, to_go[0].0), (here, here));
+                assert_eq!(to_go[1..], whole[whole.len() + 1 - to_go.len()..]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_figure_off_the_screen_leaves_the_way_done_as_it_is() {
+        // One long straight road, wider than the screen.
+        let s = [spot(-1500.0, 0, BREAK), spot(1500.0, 30_000, 0)];
+        let mut sheet = Sheet::default();
+        let scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, canvas: &mut sheet };
+        for (x, sizes) in [(-1400.0, (0, 1)), (0.0, (1, 1)), (1400.0, (1, 0))] {
+            let here = scene.view.clip([x, 0.0, 0.0], SCREEN).pixel();
+            let (done, to_go) = scene.split(&s, 0, here);
+            assert_eq!((done.len(), to_go.len()), sizes, "figure at {x}");
+        }
+    }
+
+    #[test]
+    fn at_a_jump_the_line_is_cut_between_the_two_places() {
+        let s = [spot(0.0, 0, BREAK), spot(100.0, 1, 0), spot(300.0, 2, BREAK), spot(400.0, 3, 0)];
+        let mut sheet = Sheet::default();
+        let scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, canvas: &mut sheet };
+        let (done, to_go) = scene.split(&s, 1, None);
+        assert_eq!((done.len(), to_go.len(), to_go[0].0), (1, 1, [1260.0, 600.0]));
+    }
+
+    #[test]
+    fn only_a_sharp_turn_is_rounded() {
+        let at = |x: f32, y: f32| Spot { at: [x, y, 0.0], ..spot(0.0, 0, 0) };
+        let mut sheet = Sheet::default();
+        let scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, canvas: &mut sheet };
+        let count = |points: [Spot; 3]| dots(&scene.strokes(&points).0).len();
+        assert_eq!(count([at(0.0, 0.0), at(100.0, 0.0), at(200.0, 10.0)]), 2);
+        assert_eq!(count([at(0.0, 0.0), at(100.0, 0.0), at(100.0, 100.0)]), 3);
+        assert_eq!(count([at(0.0, 0.0), at(100.0, 0.0), at(0.0, 0.0)]), 3);
+    }
+
+    #[test]
+    fn a_very_long_line_goes_without_its_edge_and_does_not_blink() {
+        let zigzag = |n: u64| -> Vec<Spot> {
+            (0..n).map(|i| Spot { at: [(i % 2) as f32 * 50.0, 0.0, 0.0], t: i, mode: Mode::Car, flags: 0 }).collect()
+        };
+        let mut sheet = Sheet::default();
+        let mut scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, canvas: &mut sheet };
+        // Two shapes per point here: a segment and the dot of the turn.
+        let edges: Vec<bool> = [4_000, 4_900, 5_100, 4_900, 4_000, 3_700, 4_900]
+            .into_iter()
+            .map(|n| {
+                assert!(scene.whole(&zigzag(n)) <= SHAPES_MAX);
+                scene.edged
+            })
+            .collect();
+        assert_eq!(edges, [true, true, false, false, false, true, true]);
     }
 
     #[test]
@@ -386,7 +587,7 @@ pub mod tests {
         let r = Replay::new(&s, Some(1.0));
         let sheet = draw(|scene| { scene.replay(&s, &r, 5.0); });
         assert!(sheet.lines.is_empty());
-        assert_eq!(sheet.discs.len(), 2);
+        assert_eq!(sheet.discs.len(), 2, "{:?}", sheet.discs);
         let [x, y] = sheet.discs[0].0;
         assert!(x > 1850.0 && x < 1920.0 && y == 600.0);
     }

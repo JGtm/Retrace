@@ -147,27 +147,22 @@ impl Pen<'_> {
     }
 
     /// Words, each before its button, in the middle of the bottom of the
-    /// screen. The number is how many presses it takes.
-    fn hints(&mut self, screen: [f32; 2], shown: Shown, list: &[(&str, usize)]) {
+    /// screen.
+    fn hints(&mut self, screen: [f32; 2], shown: Shown, list: &[&str]) {
         let (u, cap) = (self.u, CAP * self.u);
         let side = if shown == Shown::PadY { BUTTON } else { KEY } * u;
-        let between = 2.0 * u;
-        let wide = |pen: &Self, &(word, presses): &(&str, usize)| {
-            pen.width(word, Face::Heavy, cap) + WORD_GAP * u + presses as f32 * (side + between) - between
-        };
-        let total: f32 = list.iter().map(|h| wide(self, h)).sum::<f32>() + PAIR_GAP * u * (list.len() - 1) as f32;
+        let wide = |pen: &Self, word: &str| pen.width(word, Face::Heavy, cap) + WORD_GAP * u + side;
+        let total: f32 = list.iter().map(|word| wide(self, word)).sum::<f32>() + PAIR_GAP * u * (list.len() - 1) as f32;
         let mut x = (screen[0] - total) / 2.0;
         let y = screen[1] - HINTS * u;
-        for hint in list {
+        for word in list {
             let edge = OUTLINE * u;
             for d in [[-edge, -edge], [edge, -edge], [-edge, edge], [edge, edge]] {
-                self.word(hint.0, [x + d[0], y - cap / 2.0 + d[1]], Face::Heavy, cap, EDGE);
+                self.word(word, [x + d[0], y - cap / 2.0 + d[1]], Face::Heavy, cap, EDGE);
             }
-            self.word(hint.0, [x, y - cap / 2.0], Face::Heavy, cap, WORD);
-            let end = x + wide(self, hint);
-            for i in 1..=hint.1 {
-                self.button(shown, end - side * i as f32 - between * (i - 1) as f32, y);
-            }
+            self.word(word, [x, y - cap / 2.0], Face::Heavy, cap, WORD);
+            let end = x + wide(self, word);
+            self.button(shown, end - side, y);
             x = end + PAIR_GAP * u;
         }
     }
@@ -187,7 +182,7 @@ fn pen(canvas: &mut dyn Canvas, screen: [f32; 2]) -> Pen<'_> {
 
 /// What the button does while the track is hidden.
 pub fn hint(canvas: &mut dyn Canvas, screen: [f32; 2], shown: Shown) {
-    pen(canvas, screen).hints(screen, shown, &[("TRAJET", 1)]);
+    pen(canvas, screen).hints(screen, shown, &["TRAJET"]);
 }
 
 /// Where the replay is, its speed, and the button. Between the game's list,
@@ -195,10 +190,12 @@ pub fn hint(canvas: &mut dyn Canvas, screen: [f32; 2], shown: Shown) {
 pub fn bar(canvas: &mut dyn Canvas, screen: [f32; 2], player: &Player, shown: Shown) {
     let mut pen = pen(canvas, screen);
     let (u, cap) = (pen.u, CAP * pen.u);
-    let (state, action) = match (player.playing, player.whole()) {
-        (true, _) => ("LECTURE", "PAUSE"),
-        (_, true) => ("TRAJET ENTIER", "LIRE"),
-        _ => ("PAUSE", "LIRE"),
+    // The second hint is what holding the button does.
+    let (state, hints): (_, &[&str]) = match (player.playing, player.whole()) {
+        (true, _) => (if player.fast { "AVANCE RAPIDE" } else { "LECTURE" }, &["PAUSE", "AVANCE RAPIDE (MAINTENIR)"]),
+        _ if player.done => ("TRAJET ENTIER", &["MASQUER"]),
+        (_, true) => ("TRAJET ENTIER", &["LIRE", "MASQUER (MAINTENIR)"]),
+        _ => ("PAUSE", &["LIRE", "MASQUER (MAINTENIR)"]),
     };
     let left = (screen[0] - PANEL_WIDTH * u) / 2.0;
     let top = screen[1] - (PANEL_BOTTOM + PANEL_HEIGHT) * u;
@@ -215,7 +212,7 @@ pub fn bar(canvas: &mut dyn Canvas, screen: [f32; 2], player: &Player, shown: Sh
     pen.canvas.rect([left, y - height / 2.0, here - left, height], PINK, 0.0);
     let at = (here - mark[0] / 2.0).clamp(left, right - mark[0]);
     pen.canvas.rect([at, y - mark[1] / 2.0, mark[0], mark[1]], PINK, 0.0);
-    pen.hints(screen, shown, &[(action, 1), ("VITESSE", 2), ("MASQUER (MAINTENIR)", 1)]);
+    pen.hints(screen, shown, hints);
 }
 
 #[cfg(test)]
@@ -282,14 +279,13 @@ pub mod tests {
     #[test]
     fn the_bar_says_where_the_replay_is_and_stays_between_the_games_own_panels() {
         let mut p = player(true);
-        p.next_speed();
+        p.fast = true;
         p.at = 10.0;
         let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::PadY));
-        for word in ["LECTURE", "VITESSE \u{d7}2", "PAUSE", "VITESSE", "MASQUER (MAINTENIR)"] {
+        for word in ["AVANCE RAPIDE", "VITESSE \u{d7}4", "PAUSE", "AVANCE RAPIDE (MAINTENIR)"] {
             assert!(s.words(word) > 0, "{word}");
         }
-        // Three hints, the speed with two presses.
-        assert_eq!(s.words("Y"), 4);
+        assert_eq!((s.words("Y"), s.words("MASQUER (MAINTENIR)")), (2, 0));
         // A quarter of the way.
         let [_, whole, done, mark] = s.rects[..] else { panic!("{:?}", s.rects) };
         assert_eq!((done.1, mark.1), (PINK, PINK));
@@ -310,10 +306,13 @@ pub mod tests {
         p.at = 10.0;
         p.playing = false;
         let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::KeyT));
-        assert!(s.words("PAUSE") == 1 && s.words("LIRE") == 5);
+        assert!(s.words("PAUSE") == 1 && s.words("LIRE") == 5 && s.words("MASQUER (MAINTENIR)") == 5);
         p.at = 40.0;
         let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::KeyT));
         assert!(s.words("TRAJET ENTIER") == 1 && s.words("LIRE") == 5);
+        p.done = true;
+        let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::KeyT));
+        assert!(s.words("TRAJET ENTIER") == 1 && s.words("MASQUER") == 5 && s.words("LIRE") == 0 && s.words("T") == 1);
         // The mark stays inside the track at both ends.
         for at in [0.0, 40.0] {
             p.at = at;

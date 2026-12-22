@@ -6,18 +6,14 @@ use crate::lecture::Replay;
 
 /// Held longer than this, in seconds, is a long press.
 const LONG: f64 = 0.4;
-/// Two short presses let go within this time, in seconds, are a double press.
-const DOUBLE: f64 = 0.35;
-/// Speeds, one after the other, times that of the settings.
-const RATES: [f64; 6] = [1.0, 2.0, 4.0, 8.0, 0.25, 0.5];
+/// Times faster while the button is held.
+const FAST: f64 = 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Press {
     None,
-    /// Let go after a short press. It may be the first half of a `Double`.
+    /// Let go after a short press.
     Short,
-    /// The second of two short presses.
-    Double,
     /// Just became a long press.
     Long,
 }
@@ -28,8 +24,6 @@ pub struct Button {
     ready: bool,
     since: Option<f64>,
     long: bool,
-    /// When the last short press ended.
-    last: Option<f64>,
 }
 
 impl Button {
@@ -39,10 +33,6 @@ impl Button {
             if self.since.take().is_none() || std::mem::take(&mut self.long) {
                 return Press::None;
             }
-            if self.last.take().is_some_and(|last| now - last <= DOUBLE) {
-                return Press::Double;
-            }
-            self.last = Some(now);
             return Press::Short;
         }
         if !self.ready || self.long {
@@ -59,15 +49,16 @@ pub struct Player {
     pub replay: Replay,
     pub at: f64,
     pub playing: bool,
-    rate: usize,
-    /// `at` and `playing` before the last short press.
-    before: Option<(f64, bool)>,
+    /// The button is held: faster.
+    pub fast: bool,
+    /// Played up to the end.
+    pub done: bool,
 }
 
 impl Player {
     pub fn new(replay: Replay, playing: bool) -> Self {
         let at = if playing { 0.0 } else { replay.length() };
-        Self { replay, at, playing, rate: 0, before: None }
+        Self { replay, at, playing, fast: false, done: false }
     }
 
     pub fn whole(&self) -> bool {
@@ -76,31 +67,27 @@ impl Player {
 
     /// Plays, or stops where it is. From the end it starts over.
     pub fn play_or_pause(&mut self) {
-        self.before = Some((self.at, self.playing));
         if !self.playing && self.whole() {
             self.at = 0.0;
         }
         self.playing = !self.playing;
     }
 
-    /// A double press: its first half has just played or paused, which is undone.
-    pub fn next_speed(&mut self) {
-        if let Some((at, playing)) = self.before.take() {
-            self.at = at;
-            self.playing = playing;
-        }
-        self.rate = (self.rate + 1) % RATES.len();
+    fn rate(&self) -> f64 {
+        if self.fast { FAST } else { 1.0 }
     }
 
     /// Times faster than in the game.
     pub fn speed(&self) -> f64 {
-        self.replay.speed * RATES[self.rate]
+        self.replay.speed * self.rate()
     }
 
     pub fn advance(&mut self, dt: f64) {
         if self.playing {
-            self.at = (self.at + dt * RATES[self.rate]).min(self.replay.length());
+            self.at = (self.at + dt * self.rate()).min(self.replay.length());
             self.playing = !self.whole();
+            self.done = !self.playing;
+            self.fast &= self.playing;
         }
     }
 
@@ -139,22 +126,20 @@ pub mod tests {
     }
 
     #[test]
-    fn two_quick_presses_are_a_double_and_a_third_starts_again() {
+    fn two_quick_presses_are_two_presses() {
         let mut b = Button::default();
         b.update(false, 0.0);
-        let mut tap = |at: f64| {
-            b.update(true, at - 0.1);
-            b.update(false, at)
-        };
-        assert_eq!([1.0, 1.3, 1.6, 1.9].map(&mut tap), [Press::Short, Press::Double, Press::Short, Press::Double]);
-        assert_eq!([3.0, 3.5].map(&mut tap), [Press::Short, Press::Short], "too slow");
+        b.update(true, 0.9);
+        assert_eq!(b.update(false, 1.0), Press::Short);
+        b.update(true, 1.1);
+        assert_eq!(b.update(false, 1.2), Press::Short);
     }
 
     #[test]
     fn it_shows_the_whole_track_plays_from_the_start_and_stops_at_the_end() {
         let mut p = player(false);
         p.advance(1.0);
-        assert!(p.whole() && !p.playing && p.part() == 1.0);
+        assert!(p.whole() && !p.playing && !p.done && p.part() == 1.0);
         p.play_or_pause();
         p.advance(10.0);
         assert_eq!((p.at, p.part(), p.playing), (10.0, 0.25, true));
@@ -162,30 +147,25 @@ pub mod tests {
         p.advance(10.0);
         assert_eq!((p.at, p.playing), (10.0, false), "paused where it was");
         p.play_or_pause();
+        assert!(!p.done);
         p.advance(100.0);
-        assert!(p.whole() && !p.playing);
+        assert!(p.whole() && !p.playing && p.done);
         assert_eq!(player(true).at, 0.0);
     }
 
     #[test]
-    fn the_speed_goes_round() {
+    fn it_goes_faster_while_asked_and_stops_at_the_end_all_the_same() {
         let mut p = player(true);
-        let speeds: Vec<f64> = (0..7).map(|_| { let s = p.speed(); p.next_speed(); s }).collect();
-        assert_eq!(speeds, [1.0, 2.0, 4.0, 8.0, 0.25, 0.5, 1.0]);
+        p.fast = true;
         p.advance(3.0);
-        assert_eq!(p.at, 6.0, "twice as fast");
-    }
-
-    #[test]
-    fn a_double_press_changes_the_speed_and_nothing_else() {
-        for (at, playing) in [(10.0, true), (10.0, false), (40.0, false)] {
-            let mut p = player(playing);
-            p.at = at;
-            p.play_or_pause();
-            p.advance(0.2);
-            p.next_speed();
-            assert_eq!((p.at, p.playing, p.speed()), (at, playing, 2.0));
-        }
+        assert_eq!((p.at, p.speed()), (12.0, 4.0));
+        p.fast = false;
+        p.advance(3.0);
+        assert_eq!((p.at, p.speed()), (15.0, 1.0));
+        p.fast = true;
+        p.advance(10.0);
+        assert!(p.whole() && !p.playing);
+        assert_eq!(p.speed(), 1.0, "nothing moves any more");
     }
 
     #[test]

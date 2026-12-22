@@ -52,6 +52,9 @@ const TAIL_MATCH: f32 = 100.0;
 /// The last point of the file is at most this much older than its last
 /// writing: 10 seconds between two writings, and the time to see a bend.
 const TAIL_WRITTEN: u64 = 20_000;
+/// The recorder writes at once where the player arrives after a jump or a
+/// death; the position is read here a moment later, in milliseconds.
+const TAIL_LATE: u64 = 500;
 
 impl Tail {
     pub fn push(&mut self, at: [f32; 3], now_ms: u64) {
@@ -68,10 +71,13 @@ impl Tail {
     /// point and `written` when it was last written, None before this launch.
     fn after(&self, last: Option<&Point>, written: Option<u64>) -> Vec<Point> {
         let near = |l: &Point, at: [f32; 3]| dist([l.x, l.y, l.z.unwrap_or(at[2])], at);
-        // Only around the last writing: the player may have come back there since.
+        // Only around the last writing: the player may have come back there
+        // since. An arrival is written at once: the player may have been
+        // there a few seconds before too, on the way in through a door.
         let same = last.zip(written).and_then(|(l, written)| {
-            let from = self.0.partition_point(|p| p.1 <= written.saturating_sub(TAIL_WRITTEN)).saturating_sub(1);
-            let to = self.0.partition_point(|p| p.1 <= written);
+            let age = if l.flags & BREAK != 0 { TAIL_LATE } else { TAIL_WRITTEN };
+            let from = self.0.partition_point(|p| p.1 <= written.saturating_sub(age)).saturating_sub(1);
+            let to = self.0.partition_point(|p| p.1 <= written + TAIL_LATE);
             let gaps = (from..to).map(|i| (i, near(l, self.0[i].0)));
             gaps.min_by(|a, b| a.1.total_cmp(&b.1)).filter(|g| g.1 <= TAIL_MATCH).map(|g| g.0)
         });
@@ -98,7 +104,7 @@ struct Cost {
     frames: u32,
     total: f64,
     worst: f64,
-    segments: usize,
+    shapes: usize,
 }
 
 pub struct Display {
@@ -112,10 +118,15 @@ pub struct Display {
     /// When the map was last seen, while it is open.
     seen: Option<f64>,
     button: Button,
+    /// The replay was running when the button went down: what a press means
+    /// must not change when the replay ends during it.
+    moving: bool,
     /// The track, while it is shown.
     shown: Option<(Vec<Spot>, Player)>,
     /// See `next_step`.
     step: f32,
+    /// The line has its edge, see `Scene`.
+    edged: bool,
     cost: Cost,
 }
 
@@ -132,8 +143,10 @@ impl Display {
             warned: false,
             seen: None,
             button: Button::default(),
+            moving: false,
             shown: None,
             step: STEP,
+            edged: true,
             cost: Cost::default(),
         }
     }
@@ -183,31 +196,42 @@ impl Display {
         let press = self.button.update(down, now);
         match (&mut self.shown, press) {
             (None, Press::Short) => line = Some(self.show(settings, now, view.centre[2], tail)),
-            (Some(_), Press::Long) => {
+            // Held during the replay: faster. Held while it stands still: hidden.
+            (Some(_), Press::Long) if !self.moving => {
                 self.shown = None;
                 line = Some("trajet masque".to_owned());
             }
             (Some((_, player)), _) => {
+                player.fast = down && (player.fast || press == Press::Long);
                 player.advance(dt);
-                if press == Press::Short {
+                if press != Press::None && self.moving && !player.playing {
+                    // Its end came first: nothing left to pause or to speed up.
+                } else if press == Press::Short && player.done {
+                    self.shown = None;
+                    line = Some("trajet masque".to_owned());
+                } else if press == Press::Short {
                     player.play_or_pause();
                     line = Some(if player.playing { "lecture" } else { "pause" }.to_owned());
-                } else if press == Press::Double {
-                    player.next_speed();
-                    line = Some(format!("vitesse x{:.1}", player.speed()));
+                } else if press == Press::Long {
+                    line = Some(format!("avance rapide, vitesse x{:.1}", player.speed()));
                 }
             }
             _ => {}
+        }
+        if !down {
+            self.moving = self.shown.as_ref().is_some_and(|(_, player)| player.playing);
         }
         let view = self.delay.view(now)?;
         let Some((spots, player)) = &self.shown else {
             barre::hint(canvas, screen, shown);
             return line;
         };
-        let segments = Scene { view, screen, step: self.step, canvas }.replay(spots, &player.replay, player.at);
+        let mut scene = Scene { view, screen, step: self.step, edged: self.edged, canvas };
+        let shapes = scene.replay(spots, &player.replay, player.at);
+        self.edged = scene.edged;
         barre::bar(canvas, screen, player, shown);
-        self.step = next_step(self.step, segments);
-        self.cost.segments = self.cost.segments.max(segments);
+        self.step = next_step(self.step, shapes);
+        self.cost.shapes = self.cost.shapes.max(shapes);
         line
     }
 
@@ -256,11 +280,11 @@ impl Display {
         self.button = Button::default();
         let c = std::mem::take(&mut self.cost);
         Some(format!(
-            "carte fermee : {} images, {:.2} ms en moyenne, {:.2} ms au pire, {} segments au plus",
+            "carte fermee : {} images, {:.2} ms en moyenne, {:.2} ms au pire, {} formes au plus",
             c.frames,
             c.total * 1000.0 / f64::from(c.frames.max(1)),
             c.worst * 1000.0,
-            c.segments
+            c.shapes
         ))
     }
 }
@@ -315,7 +339,7 @@ mod tests {
         press(d, g, now, tail, false)
     }
 
-    /// A short press that ends at `now`; the one before must be further than a double press.
+    /// A short press that ends at `now`.
     fn tap(d: &mut Display, g: &Fake, now: f64, tail: &Tail) -> (Sheet, Option<String>) {
         frame(d, g, now - 0.2, tail);
         press(d, g, now - 0.1, tail, true);
@@ -362,21 +386,62 @@ mod tests {
         assert_eq!(line.unwrap(), "pause");
         let done = track(&sheet, FADED);
         assert_eq!((done.len(), done[0].1[0].round()), (1, 1013.0), "5.3 s at 10 m/s");
-        // Paused: it does not move. Then twice as fast.
+        // Paused: it does not move. Played again, then Y held: four times as fast, until let go.
         assert_eq!(track(&frame(&mut d, &g, 107.0, &none).0, FADED), done);
-        tap(&mut d, &g, 107.5, &none);
-        assert_eq!(tap(&mut d, &g, 107.8, &none).1.unwrap(), "vitesse x2.0");
-        assert_eq!(track(&frame(&mut d, &g, 108.0, &none).0, FADED), done, "still paused, at the same place");
-        tap(&mut d, &g, 108.5, &none);
-        assert_eq!(track(&frame(&mut d, &g, 109.5, &none).0, FADED)[0].1[0].round(), 1033.0);
-        // Y held: hidden, once.
-        frame(&mut d, &g, 109.7, &none);
-        press(&mut d, &g, 109.8, &none, true);
-        let (sheet, line) = press(&mut d, &g, 110.3, &none, true);
+        let place = |sheet: &Sheet| track(sheet, FADED)[0].1[0].round();
+        assert_eq!(tap(&mut d, &g, 107.5, &none).1.unwrap(), "lecture");
+        assert_eq!(place(&press(&mut d, &g, 107.7, &none, true).0), 1015.0);
+        let (sheet, line) = press(&mut d, &g, 108.2, &none, true);
+        assert_eq!(line.unwrap(), "avance rapide, vitesse x4.0");
+        let from = place(&sheet);
+        assert_eq!(place(&press(&mut d, &g, 108.6, &none, true).0), from + 16.0);
+        let (sheet, line) = frame(&mut d, &g, 108.7, &none);
+        assert!(line.is_none() && d.shown.is_some(), "let go: neither paused nor hidden");
+        assert_eq!(place(&sheet), from + 17.0);
+        assert_eq!(place(&frame(&mut d, &g, 109.0, &none).0), from + 20.0);
+        // Held up to the end: the whole track stays on screen.
+        press(&mut d, &g, 109.1, &none, true);
+        for i in 0..12 {
+            press(&mut d, &g, 109.6 + f64::from(i) * 0.5, &none, true);
+        }
+        assert!(d.shown.as_ref().is_some_and(|(_, p)| p.whole() && !p.playing));
+        frame(&mut d, &g, 115.2, &none);
+        assert!(d.shown.is_some());
+        // Y held while it stands still: hidden, once.
+        frame(&mut d, &g, 115.7, &none);
+        press(&mut d, &g, 115.8, &none, true);
+        let (sheet, line) = press(&mut d, &g, 116.3, &none, true);
         assert_eq!(line.unwrap(), "trajet masque");
         assert!(track(&sheet, BRIGHT).is_empty());
-        press(&mut d, &g, 110.9, &none, true);
-        assert!(frame(&mut d, &g, 111.0, &none).1.is_none() && d.shown.is_none());
+        press(&mut d, &g, 116.9, &none, true);
+        assert!(frame(&mut d, &g, 117.0, &none).1.is_none() && d.shown.is_none());
+    }
+
+    #[test]
+    fn a_press_during_which_the_replay_ends_neither_hides_the_track_nor_starts_it_again() {
+        let f = Folder::new("end", "trajet_vitesse = 1\n", &[(0.0, 0), (100.0, 10_000)]);
+        let (g, none) = (game(), Tail::default());
+        for held in [0.2, 0.6] {
+            let mut d = Display::new(f.0.clone());
+            frame(&mut d, &g, 2.5, &none);
+            tap(&mut d, &g, 2.7, &none);
+            assert_eq!(tap(&mut d, &g, 3.0, &none).1.unwrap(), "lecture");
+            for i in 1..=19 {
+                frame(&mut d, &g, 3.0 + f64::from(i) * 0.5, &none);
+            }
+            frame(&mut d, &g, 12.8, &none);
+            press(&mut d, &g, 12.9, &none, true);
+            for t in [13.05, 12.9 + held] {
+                assert!(press(&mut d, &g, t, &none, true).1.is_none());
+            }
+            assert!(frame(&mut d, &g, 13.6, &none).1.is_none());
+            assert!(d.shown.as_ref().is_some_and(|(_, p)| p.whole() && !p.playing), "held {held} s");
+            // Read to the end: the next press hides it, and the one after shows it, not played yet.
+            assert_eq!(tap(&mut d, &g, 14.0, &none).1.unwrap(), "trajet masque");
+            assert!(d.shown.is_none());
+            assert!(tap(&mut d, &g, 14.5, &none).1.unwrap().starts_with("trajet affiche"));
+            assert_eq!(tap(&mut d, &g, 15.0, &none).1.unwrap(), "lecture");
+        }
     }
 
     #[test]
@@ -442,6 +507,21 @@ mod tests {
             back.push([x, 0.0, 0.0], 30_000 + i as u64 * 4_000);
         }
         assert_eq!(back.after(Some(&last), Some(36_000)).len(), 5);
+        // Back to life 60 m away, written at once: the way to the death is not drawn again.
+        let mut respawn = Tail::default();
+        for (i, x) in [0.0, 20.0, 40.0, 100.0, 110.0].into_iter().enumerate() {
+            respawn.push([x, 0.0, 0.0], 10_000 + i as u64 * 250);
+        }
+        let arrival = Point { x: 99.0, flags: BREAK, ..last };
+        let more: Vec<(f32, u8)> = respawn.after(Some(&arrival), Some(10_700)).iter().map(|p| (p.x, p.flags)).collect();
+        assert_eq!(more, [(110.0, 0)]);
+        // In through a door, and out by the same one: the inside is not drawn again.
+        let mut door = Tail::default();
+        for (i, x) in [90.0, 98.9, 150.0, 155.0, 152.0, 101.0, 112.0].into_iter().enumerate() {
+            door.push([x, 0.0, 0.0], 10_000 + i as u64 * 1_000);
+        }
+        let more: Vec<f32> = door.after(Some(&arrival), Some(14_900)).iter().map(|p| p.x).collect();
+        assert_eq!(more, [112.0]);
         let f = Folder::new("tail", "", &[(0.0, 0), (100.0, 10_000)]);
         let (sheet, line) = tap(&mut Display::new(f.0.clone()), &game(), 1.0, &tail);
         assert!(line.unwrap().contains("2 points enregistres et 4 recents"));

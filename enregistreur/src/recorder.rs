@@ -47,10 +47,14 @@ pub const MAX_SEGMENT: f32 = 250.0;
 const MAX_WINDOW: usize = 512;
 /// Standing still this long ends the segment, so the wait shows in the times.
 const IDLE_MS: u64 = 3000;
-/// A move of more than JUMP_MIN metres, faster than JUMP_SPEED metres per
-/// second, is a teleport: no vehicle of the game goes 900 km/h.
-const JUMP_MIN: f32 = 50.0;
-const JUMP_SPEED: f32 = 250.0;
+/// A move longer than this (metres) and faster than this (metres per second)
+/// is a teleport. On foot, doors and scenes move the player a short way; the
+/// fastest there is a free fall. No vehicle of the game goes 900 km/h.
+const JUMP_ON_FOOT: (f32, f32) = (15.0, 100.0);
+const JUMP_IN_VEHICLE: (f32, f32) = (50.0, 250.0);
+/// The game stands still while it loads, and the player with it: a longer
+/// time between two readings, in ms, does not make a long move believable.
+const READ_GAP_MAX: u64 = 250;
 /// After a cut, a player found this close to the last point has not jumped.
 const RESUME_RADIUS: f32 = 5.0;
 
@@ -75,7 +79,7 @@ impl Recorder {
 
     /// Takes a reading of the player's position.
     pub fn push(&mut self, s: Sample) {
-        let since_read = s.t.saturating_sub(self.read_at);
+        let since_read = s.t.saturating_sub(self.read_at).min(READ_GAP_MAX);
         self.read_at = s.t;
         let Some(anchor) = self.anchor else {
             self.emit(s, BREAK);
@@ -92,7 +96,9 @@ impl Recorder {
         let waited = s.t.saturating_sub(last.t);
         // Since the reading before, not since the last one kept: time spent
         // standing still does not make a jump believable.
-        if moved > JUMP_MIN && moved > JUMP_SPEED * since_read as f32 / 1000.0 {
+        let on_foot = last.mode.on_foot() || s.mode.on_foot();
+        let (least, speed) = if on_foot { JUMP_ON_FOOT } else { JUMP_IN_VEHICLE };
+        if moved > least && moved > speed * since_read as f32 / 1000.0 {
             self.flush();
             self.emit(s, BREAK);
             return;
@@ -143,6 +149,11 @@ impl Recorder {
             self.window.clear();
             self.emit(last, 0);
         }
+    }
+
+    /// A break or a death was kept since the last call of `take`.
+    pub fn marked(&self) -> bool {
+        self.out.iter().any(|p| p.flags != 0)
     }
 
     /// The points kept since the last call.
@@ -446,6 +457,25 @@ mod tests {
         let mut plane = Drive::new(Mode::Air);
         plane.go(30.0, 200.0, 0.0); // 720 km/h
         assert_eq!(plane.points().iter().filter(|p| p.flags & BREAK != 0).count(), 1);
+    }
+
+    #[test]
+    fn a_door_and_a_long_loading_are_breaks_and_a_fall_or_a_slow_game_is_not() {
+        let breaks = |mode: Mode, speed: f32, wait: u64, jump: f32| {
+            let mut d = Drive::new(mode);
+            d.go(2.0, speed, 0.0);
+            d.now.x += jump;
+            d.now.t += wait;
+            d.read();
+            d.go(2.0, speed, 0.0);
+            d.points().iter().filter(|p| p.flags & BREAK != 0).count() - 1
+        };
+        assert_eq!(breaks(Mode::Foot, 2.0, 50, 30.0), 1, "a door, a scene");
+        assert_eq!(breaks(Mode::Foot, 2.0, 8_000, 1_500.0), 1, "the game stood still for 8 s, then the player is far");
+        assert_eq!(breaks(Mode::Car, 20.0, 8_000, 1_500.0), 1);
+        assert_eq!(breaks(Mode::Foot, 60.0, 50, 3.0), 0, "a free fall");
+        assert_eq!(breaks(Mode::Foot, 6.0, 250, 1.5), 0);
+        assert_eq!(breaks(Mode::Air, 130.0, 250, 32.5), 0, "a plane, with the game at 4 images per second");
     }
 
     #[test]

@@ -13,18 +13,20 @@ Ouvrir la carte. Le trajet n'est jamais affiché tant qu'on ne le demande pas.
 
 | Bouton (manette, ou clavier) | Effet |
 |---|---|
-| Y (Triangle), ou T | Affiche le trajet entier, puis lit ou met en pause |
-| Deux appuis rapides | Vitesse suivante : x1, x2, x4, x8, x0,25, x0,5 de la vitesse de départ |
-| Maintenir | Masque le trajet |
+| Y (Triangle), ou T | Affiche le trajet entier, puis lit ou met en pause ; une fois la lecture finie, le masque |
+| Maintenir pendant la lecture | Avance rapide : quatre fois plus vite, jusqu'à ce qu'on relâche |
+| Maintenir le reste du temps | Masque le trajet |
 
-Pendant la lecture, un personnage refait le chemin. Ce qui reste à parcourir est vif, ce qui est déjà refait est pâle.
+Le trait est bleu clair, bordé de sombre comme les icônes de la carte. Pendant la lecture, un personnage refait le chemin :
+ce qui reste à parcourir est vif, ce qui est déjà refait est transparent. Une route reprise plus tard reste vive jusqu'au
+dernier passage.
 Une téléportation montre des anneaux au départ et à l'arrivée ; une mort est en rouge avec une croix.
 
 ## Les deux parties
 
 | Dossier | Fichier installé | Rôle |
 |---|---|---|
-| `enregistreur/` | `mods\Trajet.asi` (ViceHook) | Écrit le chemin dans `mods\Trajet.trk` toutes les 10 secondes |
+| `enregistreur/` | `mods\Trajet.asi` (ViceHook) | Écrit le chemin dans `mods\Trajet.trk` toutes les 10 secondes, et à chaque coupure |
 | `carte/` | `plugins\TrajetCarte.asi` (VISE) | Dessine et anime ce chemin sur la carte |
 | `commun/` | | Code partagé : appels au jeu, lecture des réglages |
 | `verif/` | | Test de chargement de l'enregistreur, à lancer avant une installation |
@@ -67,7 +69,11 @@ Journaux : lignes `[Trajet]` de `mods\ViceHook.log` et `[TrajetCarte]` de `vise.
 
 - **Un point quand le chemin tourne, pas quand le temps passe.** Une ligne droite à 300 km/h donne un point tous les
   250 m, une épingle en donne beaucoup. Une heure simulée : 1 253 points, 14 Ko, écart maximal de 2,5 m.
-- **Coupures.** Un voyage rapide, un chargement, un changement de personnage ou une mort coupe la ligne.
+- **Coupures.** Un voyage rapide, un chargement, un changement de personnage ou une mort coupe la ligne. Un saut brusque
+  aussi : plus de 15 m à pied (porte, cinématique) ou de 50 m en véhicule.
+- **Croisements.** Toutes les bordures sont dessinées avant tous les traits : un croisement reste net. Le trait transparent
+  n'est dessiné qu'une fois à chaque endroit, sinon il foncerait là où le chemin se croise ou se répète.
+  Au-delà de 20 000 formes par image, la bordure n'est plus dessinée, pour garder le jeu fluide.
 - **Format** : décrit en tête de `enregistreur/src/track.rs`. 32 octets d'en-tête, puis 14 octets par point.
 - **Calage sur la carte** : chaque point est posé à son altitude réelle, avec deux images du jeu de retard. Le cadrage
   est lu dans la mémoire du jeu.
@@ -77,6 +83,8 @@ Journaux : lignes `[Trajet]` de `mods\ViceHook.log` et `[TrajetCarte]` de `vise.
 
 - Un seul fichier, quelle que soit la sauvegarde chargée.
 - Le personnage joué n'est pas noté.
+- Après le rechargement d'une sauvegarde, le chemin fait depuis cette sauvegarde reste affiché.
+- Un saut de moins de 15 m à pied, ou de 50 m en véhicule, est relié par un trait droit.
 - Un taxi et un déplacement de mission se voient comme une téléportation.
 - Les points enregistrés avant la version 0.2.0 n'ont pas d'altitude : ils prennent celle du point connu le plus proche.
 - `trajet_carte = 1` pose des points roses sur la carte : c'est un ancien essai, coupé par défaut.

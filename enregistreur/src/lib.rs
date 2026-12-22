@@ -49,7 +49,7 @@ const TRACK_FILE: &str = "Trajet.trk";
 const READ_EVERY: u64 = 50;
 /// The way of moving is looked up this often, in ms.
 const MODE_EVERY: u64 = 250;
-/// The file is written this often, in ms.
+/// The file is written this often, in ms, and at each break or death.
 const WRITE_EVERY: u64 = 10_000;
 /// A line in ViceHook.log this often, in ms.
 const REPORT_EVERY: u64 = 60_000;
@@ -307,6 +307,10 @@ impl Mod {
             self.recorder.push(sample);
         }
         self.dead = dead;
+        if self.recorder.marked() {
+            // At once: the map would join the two sides of a break it does not know.
+            self.next_write = now;
+        }
     }
 
     /// Writes the points kept since the last time, and those a failed

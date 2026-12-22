@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "trajet"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "commun",
  "windows-sys",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "trajet-carte"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "commun",
 ]

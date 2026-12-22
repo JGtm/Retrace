@@ -1,8 +1,8 @@
 //! TrajetCarte: shows the track recorded by Trajet on the pause menu's map,
 //! and replays it, on demand. A VISE extension (plugins\TrajetCarte.asi).
 //!
-//! On the map, with Y (or the T key): show the track, then play or pause.
-//! Twice quickly: next speed. Long press: hide it.
+//! On the map, with Y (or the T key): show the track, then play or pause;
+//! after the end, hide it. Held during the replay: faster. Held while it stands still: hide it.
 //!
 //! Settings in ReglagesMods.ini, also in the game's Settings, Mods tab:
 //! - trajet_trace: 0 turns all this off;
@@ -20,6 +20,7 @@ pub mod dessin;
 pub mod jeu;
 pub mod lecteur;
 pub mod lecture;
+pub mod voile;
 /// The file format, shared with the recorder. Not taken from the `trajet`
 /// crate: that one brings a DllMain of its own, for ViceHook.
 #[path = "../../enregistreur/src/track.rs"]
@@ -33,7 +34,7 @@ use dessin::{Canvas, Colour};
 use jeu::{Answer, Painter};
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
@@ -154,6 +155,8 @@ static SINCE_READ: Mutex<f64> = Mutex::new(0.0);
 static ATLAS: OnceLock<Box<Atlas>> = OnceLock::new();
 /// How many more times to ask VISE for them.
 static ATLAS_TRIES: AtomicU32 = AtomicU32::new(2400);
+/// The font last drawn with, to log a change: 0 none yet, 1 VISE's, 2 the game's.
+static FONT_DRAWN: AtomicU8 = AtomicU8::new(0);
 /// The mods folder is beside the game's program, like VISE's plugins folder.
 static DISPLAY: LazyLock<Mutex<Display>> = LazyLock::new(|| {
     let game = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("mods")));
@@ -340,6 +343,10 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const DrawApi) {
         // A dot nobody sees says whether VISE has the picture ready to draw.
         let font = ATLAS.get().map(|atlas| &**atlas).zip(Painter::new());
         let font = font.filter(|(atlas, painter)| painter.draw(atlas, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], [0.0; 4]));
+        if ATLAS.get().is_some() && FONT_DRAWN.swap(1 + u8::from(font.is_some()), Ordering::Relaxed) != 1 + u8::from(font.is_some()) {
+            let which = if font.is_some() { "celle du jeu" } else { "celle de VISE, qui refuse les lettres du jeu" };
+            log(LOG_INFO, &format!("police dessinee : {which}"));
+        }
         let mut overlay = Overlay { api, font };
         let mut display = lock(&DISPLAY);
         let now = START.elapsed().as_secs_f64();
