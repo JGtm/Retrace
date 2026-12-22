@@ -83,7 +83,7 @@ first called Trajet.
 | `carte/` | `plugins\RetraceMap.asi` (VISE) | Draws and replays the route on the map |
 | `commun/` | | Shared code: calls to the game, settings |
 | `verif/` | | Loads the recorder outside the game, to test it before installing |
-| `menu/` | | Settings to add to `ReglagesMods.ini` and to the game's menu |
+| `menu/` | | The optional settings file, in English and in French |
 
 - **A point when the path bends, not when time passes.** A straight road at 300 km/h takes a point every 250 m, a hairpin
   takes many. In a simulated hour of play: 1,253 points, 14 KB, and never more than 2.5 m from the real path.
@@ -102,8 +102,7 @@ cargo test --release
 .\package.ps1
 ```
 
-`package.ps1` builds the mod and makes the zip. The `menu\NativeSettings-retrace*.xml` files are for a modified Native
-Settings that is not public. Do not add them to the original one: it does not know this settings file and rejects them.
+`package.ps1` builds the mod and makes the zip.
 
 ## Licence
 
