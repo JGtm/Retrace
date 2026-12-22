@@ -6,7 +6,7 @@ use crate::cadrage::{self, Delay, Map, Memory, Size};
 use crate::dessin::{Canvas, STEP, Scene, next_step};
 use crate::lecteur::{Button, Player, Press};
 use crate::lecture::{Replay, Spot, dist, spots};
-use crate::track::{self, BREAK, Mode, Point};
+use crate::track::{self, BREAK, Mode, Point, Who};
 use commun::reglages::Reglages;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -25,6 +25,8 @@ pub struct Settings {
     pub speed: Option<f64>,
     /// The recorder is on: what it has not written yet is added to the line.
     pub recording: bool,
+    /// Only the way of the character being played, not both.
+    pub played_only: bool,
 }
 
 impl Settings {
@@ -35,6 +37,7 @@ impl Settings {
             animation: r.bool("trajet_animation", false),
             speed: (speed > 0.0).then_some(f64::from(speed)),
             recording: r.bool("trajet_actif", true),
+            played_only: r.bool("trajet_personnage_joue", false),
         }
     }
 }
@@ -42,7 +45,7 @@ impl Settings {
 /// The last positions of the player. The recorder writes every 10 seconds
 /// and only when the path bends: without this the line would stop short.
 #[derive(Default)]
-pub struct Tail(VecDeque<([f32; 3], u64)>);
+pub struct Tail(VecDeque<([f32; 3], u64, Who)>);
 
 const TAIL_KEPT: usize = 2000;
 /// Between two positions a quarter of a second apart, more is a jump, in metres.
@@ -57,14 +60,22 @@ const TAIL_WRITTEN: u64 = 20_000;
 const TAIL_LATE: u64 = 500;
 
 impl Tail {
-    pub fn push(&mut self, at: [f32; 3], now_ms: u64) {
-        if !at.iter().all(|v| v.is_finite()) || self.0.back().is_some_and(|(last, _)| dist(*last, at) < 1.0) {
+    pub fn push(&mut self, at: [f32; 3], now_ms: u64, who: Who) {
+        // No answer this time: still the same one, as in the recorder.
+        let who = if who == Who::Unknown { self.played() } else { who };
+        let same = |last: &([f32; 3], u64, Who)| last.2 == who && dist(last.0, at) < 1.0;
+        if !at.iter().all(|v| v.is_finite()) || self.0.back().is_some_and(same) {
             return;
         }
-        self.0.push_back((at, now_ms));
+        self.0.push_back((at, now_ms, who));
         while self.0.len() > TAIL_KEPT {
             self.0.pop_front();
         }
+    }
+
+    /// The character being played.
+    fn played(&self) -> Who {
+        self.0.back().map_or(Who::Unknown, |p| p.2)
     }
 
     /// The points that come after those of the file. `last` is its last
@@ -78,21 +89,23 @@ impl Tail {
             let age = if l.flags & BREAK != 0 { TAIL_LATE } else { TAIL_WRITTEN };
             let from = self.0.partition_point(|p| p.1 <= written.saturating_sub(age)).saturating_sub(1);
             let to = self.0.partition_point(|p| p.1 <= written + TAIL_LATE);
-            let gaps = (from..to).map(|i| (i, near(l, self.0[i].0)));
+            // The other character may have stood at the same place.
+            let own = |i: &usize| l.who == Who::Unknown || self.0[*i].2 == l.who;
+            let gaps = (from..to).filter(own).map(|i| (i, near(l, self.0[i].0)));
             gaps.min_by(|a, b| a.1.total_cmp(&b.1)).filter(|g| g.1 <= TAIL_MATCH).map(|g| g.0)
         });
         let from = same.map_or(0, |i| i + 1);
         let start = self.0.get(from.saturating_sub(1)).map_or(0, |p| p.1);
-        let mut before = same.map(|i| self.0[i].0);
+        let mut before = same.map(|i| (self.0[i].0, self.0[i].2));
         let base = last.map_or(0, |l| l.t);
         self.0
             .iter()
             .skip(from)
-            .map(|&(at, t)| {
-                let linked = before.is_some_and(|b| dist(b, at) <= TAIL_JUMP);
-                before = Some(at);
+            .map(|&(at, t, who)| {
+                let linked = before.is_some_and(|b| b.1 == who && dist(b.0, at) <= TAIL_JUMP);
+                before = Some((at, who));
                 let flags = if linked { 0 } else { BREAK };
-                Point { x: at[0], y: at[1], z: Some(at[2]), t: base + t.saturating_sub(start), mode: Mode::Foot, flags }
+                Point { x: at[0], y: at[1], z: Some(at[2]), t: base + t.saturating_sub(start), mode: Mode::Foot, flags, who }
             })
             .collect()
     }
@@ -152,9 +165,9 @@ impl Display {
     }
 
     /// One frame at `now` seconds. `button` says whether the button is
-    /// down and how to draw it; it is called while the map is open. `tail` gives the positions
-    /// not written yet; it is called when the track is shown. Returns a line
-    /// for the journal.
+    /// down and how to draw it; it is called while the map is open. `tail`
+    /// gives access to the last positions; it is called when the track is
+    /// shown. Returns a line for the journal.
     pub fn frame(
         &mut self,
         mem: &dyn Memory,
@@ -162,7 +175,7 @@ impl Display {
         screen: [f32; 2],
         canvas: &mut dyn Canvas,
         button: &dyn Fn() -> (bool, Shown),
-        tail: impl FnOnce(&dyn Fn(&Tail) -> Vec<Point>) -> Vec<Point>,
+        tail: impl Fn(&mut dyn FnMut(&Tail)),
     ) -> Option<String> {
         self.reglages.refresh(&self.settings_file, (now * 1000.0) as u64);
         let settings = Settings::read(&self.reglages);
@@ -249,21 +262,33 @@ impl Display {
         settings: Settings,
         now: f64,
         height: f32,
-        tail: impl FnOnce(&dyn Fn(&Tail) -> Vec<Point>) -> Vec<Point>,
+        tail: impl Fn(&mut dyn FnMut(&Tail)),
     ) -> String {
         let stored = std::fs::read(&self.track_file);
         let mut points = stored.as_deref().ok().and_then(track::decode).unwrap_or_default();
         let written = points.len();
+        let mut played = Who::Unknown;
+        tail(&mut |t| played = t.played());
         if settings.recording {
             let age = std::fs::metadata(&self.track_file).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok());
             let written = age.and_then(|age| ((now * 1000.0) as u64).checked_sub(age.as_millis() as u64));
-            points.extend(tail(&|t| t.after(points.last(), written)));
+            tail(&mut |t| {
+                let more = t.after(points.last(), written);
+                points.extend(more);
+            });
+        }
+        let recent = points.len() - written;
+        // Where the other one took over there is a break already. What has no
+        // name stays: it may be this one's.
+        let alone = settings.played_only && played != Who::Unknown;
+        if alone {
+            points.retain(|p| p.who == played || p.who == Who::Unknown);
         }
         let spots = spots(&points, height);
         let replay = Replay::new(&spots, settings.speed);
         let line = format!(
-            "trajet affiche : {written} points enregistres et {} recents, lecture de {:.1} s, vitesse x{:.1}, {} sauts{}",
-            points.len() - written,
+            "trajet affiche : {written} points enregistres et {recent} recents, {}, lecture de {:.1} s, vitesse x{:.1}, {} sauts{}",
+            if alone { format!("{played:?} seulement") } else { "les deux personnages".to_owned() },
             replay.length(),
             replay.speed,
             replay.jumps(),
@@ -294,7 +319,7 @@ mod tests {
     use super::*;
     use crate::cadrage::tests::Fake;
     use crate::dessin::tests::Sheet;
-    use crate::dessin::{BRIGHT, FADED};
+    use crate::dessin::{BLUE, PEACH, faded};
     use crate::track::{Encoder, TrackFile};
 
     const SCREEN: [f32; 2] = [1920.0, 1200.0];
@@ -312,7 +337,7 @@ mod tests {
             let mut bytes = Vec::new();
             for (i, &(x, t)) in xs.iter().enumerate() {
                 let flags = if i == 0 { BREAK } else { 0 };
-                bytes.extend(e.encode(&Point { x, y: 0.0, z: Some(0.0), t, mode: Mode::Foot, flags }));
+                bytes.extend(e.encode(&Point { x, y: 0.0, z: Some(0.0), t, mode: Mode::Foot, flags, who: Who::Unknown }));
             }
             TrackFile::new(dir.join("Retrace.trk")).append(&bytes).unwrap();
             Self(dir)
@@ -353,10 +378,11 @@ mod tests {
 
     #[test]
     fn the_options_are_read_and_nothing_plays_by_itself_by_default() {
-        let on = Settings { line: true, animation: false, speed: None, recording: true };
+        let on = Settings { line: true, animation: false, speed: None, recording: true, played_only: false };
         assert_eq!(Settings::read(&Reglages::default()), on);
-        let r = Reglages::from_text("trajet_trace = 0\ntrajet_animation = 1\ntrajet_vitesse = 20\ntrajet_actif = 0\n");
-        assert_eq!(Settings::read(&r), Settings { line: false, animation: true, speed: Some(20.0), recording: false });
+        let r = Reglages::from_text("trajet_trace = 0\ntrajet_animation = 1\ntrajet_vitesse = 20\ntrajet_actif = 0\ntrajet_personnage_joue = 1\n");
+        let other = Settings { line: false, animation: true, speed: Some(20.0), recording: false, played_only: true };
+        assert_eq!(Settings::read(&r), other);
     }
 
     #[test]
@@ -367,13 +393,13 @@ mod tests {
         // Y still down from before the map opened: no press.
         assert_eq!(press(&mut d, &g, 99.0, &none, true).1.unwrap(), "carte ouverte");
         let (sheet, line) = frame(&mut d, &g, 99.1, &none);
-        assert!(line.is_none() && track(&sheet, BRIGHT).is_empty());
+        assert!(line.is_none() && track(&sheet, BLUE).is_empty());
         assert!(sheet.words("TRAJET") > 0 && sheet.rects.is_empty());
         // Shown whole, and it stays so.
         let (sheet, line) = tap(&mut d, &g, 100.0, &none);
-        assert!(line.unwrap().contains("3 points enregistres et 0 recents, lecture de 20.0 s, vitesse x1.0, 0 sauts"));
-        assert_eq!((track(&sheet, BRIGHT).len(), sheet.words("TRAJET ENTIER")), (2, 1));
-        assert_eq!(track(&frame(&mut d, &g, 100.8, &none).0, BRIGHT).len(), 2);
+        assert!(line.unwrap().contains("3 points enregistres et 0 recents, les deux personnages, lecture de 20.0 s, vitesse x1.0, 0 sauts"));
+        assert_eq!((track(&sheet, BLUE).len(), sheet.words("TRAJET ENTIER")), (2, 1));
+        assert_eq!(track(&frame(&mut d, &g, 100.8, &none).0, BLUE).len(), 2);
         // Played from the start; the view is missing for one frame.
         assert_eq!(tap(&mut d, &g, 101.0, &none).1.unwrap(), "lecture");
         g.show(false);
@@ -384,11 +410,11 @@ mod tests {
         }
         let (sheet, line) = tap(&mut d, &g, 106.3, &none);
         assert_eq!(line.unwrap(), "pause");
-        let done = track(&sheet, FADED);
+        let done = track(&sheet, faded(Who::Unknown));
         assert_eq!((done.len(), done[0].1[0].round()), (1, 1013.0), "5.3 s at 10 m/s");
         // Paused: it does not move. Played again, then Y held: four times as fast, until let go.
-        assert_eq!(track(&frame(&mut d, &g, 107.0, &none).0, FADED), done);
-        let place = |sheet: &Sheet| track(sheet, FADED)[0].1[0].round();
+        assert_eq!(track(&frame(&mut d, &g, 107.0, &none).0, faded(Who::Unknown)), done);
+        let place = |sheet: &Sheet| track(sheet, faded(Who::Unknown))[0].1[0].round();
         assert_eq!(tap(&mut d, &g, 107.5, &none).1.unwrap(), "lecture");
         assert_eq!(place(&press(&mut d, &g, 107.7, &none, true).0), 1015.0);
         let (sheet, line) = press(&mut d, &g, 108.2, &none, true);
@@ -412,7 +438,7 @@ mod tests {
         press(&mut d, &g, 115.8, &none, true);
         let (sheet, line) = press(&mut d, &g, 116.3, &none, true);
         assert_eq!(line.unwrap(), "trajet masque");
-        assert!(track(&sheet, BRIGHT).is_empty());
+        assert!(track(&sheet, BLUE).is_empty());
         press(&mut d, &g, 116.9, &none, true);
         assert!(frame(&mut d, &g, 117.0, &none).1.is_none() && d.shown.is_none());
     }
@@ -457,7 +483,7 @@ mod tests {
         g.open(true);
         let (sheet, line) = frame(&mut d, &g, 1.8, &none);
         assert_eq!(line.unwrap(), "carte ouverte");
-        assert!(track(&sheet, BRIGHT).is_empty() && sheet.rects.is_empty());
+        assert!(track(&sheet, BLUE).is_empty() && sheet.rects.is_empty());
     }
 
     #[test]
@@ -468,10 +494,41 @@ mod tests {
         assert!(sheet.lines.is_empty() && sheet.texts.is_empty() && line.is_none());
         std::fs::write(f.0.join("ReglagesMods.ini"), "trajet_trace = 1\n; plus long\n").unwrap();
         frame(&mut d, &game(), 3.5, &Tail::default());
-        assert_eq!(track(&tap(&mut d, &game(), 4.0, &Tail::default()).0, BRIGHT).len(), 1);
+        assert_eq!(track(&tap(&mut d, &game(), 4.0, &Tail::default()).0, BLUE).len(), 1);
         std::fs::write(f.0.join("ReglagesMods.ini"), "trajet_trace = 0\n").unwrap();
         let (sheet, line) = frame(&mut d, &game(), 6.5, &Tail::default());
         assert!(sheet.lines.is_empty() && line.unwrap().starts_with("carte fermee"));
+    }
+
+    #[test]
+    fn each_character_has_a_colour_and_one_can_be_shown_alone() {
+        let f = Folder::new("two", "", &[]);
+        let mut e = Encoder::default();
+        let way = [(Who::Lucia, 0.0, BREAK), (Who::Lucia, 100.0, 0), (Who::Jason, 300.0, BREAK), (Who::Jason, 400.0, 0), (Who::Lucia, 100.0, BREAK), (Who::Lucia, 50.0, 0)];
+        let bytes: Vec<u8> = way
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &(who, x, flags))| {
+                e.encode(&Point { x, y: 0.0, z: Some(0.0), t: i as u64 * 1_000, mode: Mode::Foot, flags, who })
+            })
+            .collect();
+        TrackFile::new(f.0.join("Retrace.trk")).append(&bytes).unwrap();
+        // Jason is played now, next to where Lucia was left.
+        let mut tail = Tail::default();
+        tail.push([50.0, 0.0, 0.0], 0, Who::Lucia);
+        tail.push([50.0, 0.0, 0.0], 250, Who::Jason);
+        tail.push([10.0, 0.0, 0.0], 500, Who::Unknown); // no answer this time
+        assert_eq!((tail.0.len(), tail.played()), (3, Who::Jason));
+        let (sheet, line) = tap(&mut Display::new(f.0.clone()), &game(), 1.0, &tail);
+        assert!(line.unwrap().contains("les deux personnages"));
+        assert_eq!(track(&sheet, BLUE), [([1260.0, 600.0], [1360.0, 600.0]), ([1010.0, 600.0], [970.0, 600.0])]);
+        assert_eq!(track(&sheet, PEACH), [([960.0, 600.0], [1060.0, 600.0]), ([1060.0, 600.0], [1010.0, 600.0])]);
+        // Only the one being played: the same way, without the other's.
+        std::fs::write(f.0.join("ReglagesMods.ini"), "trajet_personnage_joue = 1\n").unwrap();
+        let (alone, line) = tap(&mut Display::new(f.0.clone()), &game(), 1.0, &tail);
+        assert!(line.unwrap().contains("Jason seulement"));
+        assert!(track(&alone, PEACH).is_empty());
+        assert_eq!(track(&alone, BLUE), track(&sheet, BLUE));
     }
 
     #[test]
@@ -488,10 +545,10 @@ mod tests {
     fn the_line_goes_on_to_the_player_and_a_jump_is_not_joined() {
         let mut tail = Tail::default();
         for (i, x) in [0.0, 0.5, 40.0, 100.0, 140.0, 180.0, 900.0, 940.0].into_iter().enumerate() {
-            tail.push([x, 0.0, 0.0], i as u64 * 250);
+            tail.push([x, 0.0, 0.0], i as u64 * 250, Who::Unknown);
         }
         assert_eq!(tail.0.len(), 7, "standing still adds nothing");
-        let last = Point { x: 101.0, y: 0.0, z: None, t: 5_000, mode: Mode::Foot, flags: 0 };
+        let last = Point { x: 101.0, y: 0.0, z: None, t: 5_000, mode: Mode::Foot, flags: 0, who: Who::Unknown };
         let more: Vec<(f32, u64, u8)> = tail.after(Some(&last), Some(750)).iter().map(|p| (p.x, p.t, p.flags)).collect();
         assert_eq!(more, [(140.0, 5_250, 0), (180.0, 5_500, 0), (900.0, 5_750, BREAK), (940.0, 6_000, 0)]);
         // The file ends far from here: the recent part stands on its own.
@@ -504,13 +561,13 @@ mod tests {
         // There and back since the last writing: both ways are kept.
         let mut back = Tail::default();
         for (i, x) in [0.0, 100.0, 600.0, 1100.0, 600.0, 101.0, 50.0].into_iter().enumerate() {
-            back.push([x, 0.0, 0.0], 30_000 + i as u64 * 4_000);
+            back.push([x, 0.0, 0.0], 30_000 + i as u64 * 4_000, Who::Unknown);
         }
         assert_eq!(back.after(Some(&last), Some(36_000)).len(), 5);
         // Back to life 60 m away, written at once: the way to the death is not drawn again.
         let mut respawn = Tail::default();
         for (i, x) in [0.0, 20.0, 40.0, 100.0, 110.0].into_iter().enumerate() {
-            respawn.push([x, 0.0, 0.0], 10_000 + i as u64 * 250);
+            respawn.push([x, 0.0, 0.0], 10_000 + i as u64 * 250, Who::Unknown);
         }
         let arrival = Point { x: 99.0, flags: BREAK, ..last };
         let more: Vec<(f32, u8)> = respawn.after(Some(&arrival), Some(10_700)).iter().map(|p| (p.x, p.flags)).collect();
@@ -518,13 +575,13 @@ mod tests {
         // In through a door, and out by the same one: the inside is not drawn again.
         let mut door = Tail::default();
         for (i, x) in [90.0, 98.9, 150.0, 155.0, 152.0, 101.0, 112.0].into_iter().enumerate() {
-            door.push([x, 0.0, 0.0], 10_000 + i as u64 * 1_000);
+            door.push([x, 0.0, 0.0], 10_000 + i as u64 * 1_000, Who::Unknown);
         }
         let more: Vec<f32> = door.after(Some(&arrival), Some(14_900)).iter().map(|p| p.x).collect();
         assert_eq!(more, [112.0]);
         let f = Folder::new("tail", "", &[(0.0, 0), (100.0, 10_000)]);
         let (sheet, line) = tap(&mut Display::new(f.0.clone()), &game(), 1.0, &tail);
         assert!(line.unwrap().contains("2 points enregistres et 4 recents"));
-        assert_eq!(track(&sheet, BRIGHT).last().unwrap().1, [1900.0, 600.0]);
+        assert_eq!(track(&sheet, BLUE).last().unwrap().1, [1900.0, 600.0]);
     }
 }

@@ -1,10 +1,10 @@
 //! The replay of the track: where the figure is at each moment.
 //!
 //! The times come from the file. Standing still is cut short, and a jump
-//! (fast travel, a new session, a respawn) takes a fixed time on screen,
+//! (fast travel, a new session, a respawn, the other character) takes a fixed time on screen,
 //! whatever the speed: it is an effect, not a journey.
 
-use crate::track::{BREAK, DEATH, Mode, Point};
+use crate::track::{BREAK, DEATH, Mode, Point, Who};
 
 /// A point of the track, ready to draw.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -14,12 +14,18 @@ pub struct Spot {
     pub t: u64,
     pub mode: Mode,
     pub flags: u8,
+    pub who: Who,
 }
 
 impl Spot {
     /// A line goes from the point before to this one.
     pub fn linked(&self) -> bool {
         self.flags & BREAK == 0
+    }
+
+    /// From here the player goes on with the other character.
+    pub fn hands_over(&self, to: &Self) -> bool {
+        self.who != to.who && self.who != Who::Unknown && to.who != Who::Unknown
     }
 }
 
@@ -43,7 +49,7 @@ pub fn spots(points: &[Point], fallback: f32) -> Vec<Spot> {
                 (Some(one), None) | (None, Some(one)) => one.1,
                 (None, None) => fallback,
             };
-            Spot { at: [p.x, p.y, z], t: p.t, mode: p.mode, flags: p.flags }
+            Spot { at: [p.x, p.y, z], t: p.t, mode: p.mode, flags: p.flags, who: p.who }
         })
         .collect()
 }
@@ -87,7 +93,9 @@ impl Replay {
     pub fn new(spots: &[Spot], speed: Option<f64>) -> Self {
         let pair = |i: usize| i.checked_sub(1).map(|before| (spots[before], spots[i]));
         let jumps: Vec<bool> = (0..spots.len())
-            .map(|i| pair(i).is_some_and(|(a, b)| !b.linked() && (a.flags & DEATH != 0 || dist(a.at, b.at) > JUMP_MIN)))
+            .map(|i| pair(i).is_some_and(|(a, b)| {
+                !b.linked() && (a.flags & DEATH != 0 || a.hands_over(&b) || dist(a.at, b.at) > JUMP_MIN)
+            }))
             .collect();
         let real: Vec<f64> = (0..spots.len())
             .map(|i| match pair(i) {
@@ -145,7 +153,7 @@ mod tests {
     use super::*;
 
     fn point(x: f32, z: Option<f32>, t: u64, flags: u8) -> Point {
-        Point { x, y: 0.0, z, t, mode: Mode::Foot, flags }
+        Point { x, y: 0.0, z, t, mode: Mode::Foot, flags, who: Who::Unknown }
     }
 
     #[test]
@@ -190,6 +198,19 @@ mod tests {
         let r = Replay::new(&s, Some(1.0));
         assert_eq!(r.at(&s, 3.0 + JUMP / 2.0), Step::Jump { from: 2, k: 0.5, death: true });
         assert!(matches!(r.at(&s, r.length() - 0.01), Step::Jump { from: 5, death: false, .. }));
+    }
+
+    #[test]
+    fn the_other_character_takes_over_even_from_the_same_place() {
+        let by = |who, x, t, flags| Point { who, ..point(x, None, t, flags) };
+        let (jason, lucia) = (Who::Jason, Who::Lucia);
+        let s = spots(&[by(lucia, 0.0, 0, BREAK), by(lucia, 10.0, 1_000, 0), by(jason, 12.0, 1_000, BREAK), by(jason, 20.0, 2_000, 0)], 0.0);
+        let r = Replay::new(&s, Some(1.0));
+        assert_eq!((r.jumps(), r.length()), (1, 2.0 + JUMP));
+        assert_eq!(r.at(&s, 1.0 + JUMP / 2.0), Step::Jump { from: 1, k: 0.5, death: false });
+        // Not known who it was: nothing to show.
+        let s = spots(&[by(Who::Unknown, 0.0, 0, BREAK), by(jason, 5.0, 0, BREAK)], 0.0);
+        assert_eq!(Replay::new(&s, Some(1.0)).jumps(), 0);
     }
 
     #[test]

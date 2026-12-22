@@ -3,8 +3,9 @@
 use crate::barre::Atlas;
 use crate::cadrage::{Clip, NEAR, View};
 use crate::lecture::{Replay, Spot, Step};
-use crate::track::Mode;
+use crate::track::{Mode, Who};
 use crate::voile::Veil;
+use std::ops::Range;
 
 pub type Colour = [f32; 4];
 
@@ -24,14 +25,33 @@ pub trait Canvas {
     fn image(&mut self, atlas: &Atlas, place: [f32; 4], from: [f32; 4], colour: Colour);
 }
 
+/// Jason's blue, also for a way recorded before the character was.
+pub const BLUE: Colour = [0.15, 0.9, 1.0, 1.0];
+/// Lucia's pastel peach.
+pub const PEACH: Colour = [1.0, 0.72, 0.56, 1.0];
+/// How much shows of the way already replayed: the same colour, see-through,
+/// without an edge (it would show under the line). `Veil` draws each place once.
+/// Peach needs more: the roads and the towns of the map are pale.
+const FADE: [f32; 2] = [0.45, 0.62];
+
 /// The way still to go, and the whole line when nothing is replayed.
-pub const BRIGHT: Colour = [0.15, 0.9, 1.0, 1.0];
-/// The way already replayed: the same blue, see-through, without an edge
-/// (it would show under the line). `Veil` draws each place once.
-pub const FADED: Colour = [0.15, 0.9, 1.0, 0.45];
+pub fn bright(who: Who) -> Colour {
+    if who == Who::Lucia { PEACH } else { BLUE }
+}
+
+pub fn faded(who: Who) -> Colour {
+    let [r, g, b, _] = bright(who);
+    [r, g, b, FADE[usize::from(who == Who::Lucia)]]
+}
+
+/// The figure: the same colour, lighter, so it shows on its own line.
+fn body(who: Who) -> Colour {
+    let [r, g, b, _] = bright(who).map(|v| v + (1.0 - v) * 0.4);
+    [r, g, b, 1.0]
+}
+
 /// The dark edge of the line, the colour of the game's panels.
 pub const EDGE: Colour = [0.125, 0.125, 0.173, 1.0];
-const FIGURE: Colour = [1.0, 0.95, 0.8, 1.0];
 const DEATH: Colour = [1.0, 0.2, 0.15, 1.0];
 const BLACK: Colour = [0.0, 0.0, 0.0, 0.85];
 
@@ -102,24 +122,54 @@ fn cut(a: [f32; 2], b: [f32; 2], screen: [f32; 2]) -> Option<([f32; 2], [f32; 2]
 pub type Stroke = ([f32; 2], [f32; 2]);
 
 /// Where dots round the line: at both ends of each stretch, and at the sharp
-/// turns, where two wide segments leave a notch.
-fn dots(strokes: &[Stroke]) -> Vec<[f32; 2]> {
+/// turns, where two wide segments leave a notch. Each with its segment.
+fn dots(strokes: &[Stroke]) -> Vec<([f32; 2], usize)> {
     let mut dots = Vec::new();
     let mut before: Option<Stroke> = None;
-    for &(a, b) in strokes {
+    for (i, &(a, b)) in strokes.iter().enumerate() {
         match before {
             Some((from, to)) if to == a => {
                 let (u, v) = ([to[0] - from[0], to[1] - from[1]], [b[0] - a[0], b[1] - a[1]]);
                 if u[0] * v[0] + u[1] * v[1] < SHARP * u[0].hypot(u[1]) * v[0].hypot(v[1]) {
-                    dots.push(a);
+                    dots.push((a, i));
                 }
             }
-            _ => dots.extend(before.map(|s| s.1).into_iter().chain([a])),
+            _ => dots.extend(before.map(|s| (s.1, i - 1)).into_iter().chain([(a, i)])),
         }
         before = Some((a, b));
     }
-    dots.extend(before.map(|s| s.1));
+    dots.extend(before.map(|s| (s.1, strokes.len() - 1)));
     dots
+}
+
+/// The runs of segments of the same character.
+fn runs(whos: &[Who]) -> Vec<Range<usize>> {
+    let mut from = 0;
+    whos.chunk_by(|a, b| a == b)
+        .map(|run| {
+            from += run.len();
+            from - run.len()..from
+        })
+        .collect()
+}
+
+/// The line cut in two where the replay is.
+struct Split {
+    done: Vec<Stroke>,
+    to_go: Vec<Stroke>,
+    /// Who went each segment of the whole line. `done` has its first ones and
+    /// `to_go` its last ones; the one under the figure can be in both.
+    whos: Vec<Who>,
+}
+
+impl Split {
+    fn whos_done(&self) -> &[Who] {
+        &self.whos[..self.done.len()]
+    }
+
+    fn whos_to_go(&self) -> &[Who] {
+        &self.whos[self.whos.len() - self.to_go.len()..]
+    }
 }
 
 impl Scene<'_> {
@@ -165,8 +215,9 @@ impl Scene<'_> {
     /// `here` on the screen. The whole line is made first, then cut: the rest
     /// does not change shape as the figure moves on, and both parts end
     /// exactly under it.
-    fn split(&self, spots: &[Spot], from: usize, here: Option<[f32; 2]>) -> (Vec<Stroke>, Vec<Stroke>) {
+    fn split(&self, spots: &[Spot], from: usize, here: Option<[f32; 2]>) -> Split {
         let (mut done, joins) = self.strokes(spots);
+        let whos = joins.iter().map(|j| spots[j.1].who).collect();
         let mut to_go = done.split_off(joins.partition_point(|j| j.1 <= from));
         if let Some(&(start, _)) = joins.get(done.len())
             && start <= from
@@ -180,7 +231,7 @@ impl Scene<'_> {
                 if past {
                     done.push(to_go.remove(0));
                 }
-                return (done, to_go);
+                return Split { done, to_go, whos };
             }
             let before = (first.0, here);
             first.0 = here;
@@ -191,25 +242,31 @@ impl Scene<'_> {
                 to_go.remove(0);
             }
         }
-        (done, to_go)
+        Split { done, to_go, whos }
     }
 
-    /// Draws the bright line. The whole edge goes under the whole line: at a
-    /// crossing, or on a road taken twice, no edge cuts the line. `others`
+    /// Draws the bright line, each segment in the colour of its character.
+    /// The whole edge goes under the whole line: at a crossing, or on a road
+    /// taken twice, no edge cuts the line. `others`
     /// is how many shapes the rest takes: too much goes without the edge.
     /// Returns how many shapes were drawn.
-    fn ink(&mut self, strokes: &[Stroke], others: usize) -> usize {
+    fn ink(&mut self, strokes: &[Stroke], whos: &[Who], others: usize) -> usize {
         let u = self.unit();
         let dots = dots(strokes);
         let shapes = strokes.len() + dots.len();
         self.edged = (others + shapes) * 2 <= if self.edged { EDGE_MAX.0 } else { EDGE_MAX.1 };
-        let edge = self.edged.then_some((EDGE, LINE + EDGE_WIDTH * 2.0));
-        for (colour, width) in edge.into_iter().chain([(BRIGHT, LINE)]) {
-            for &(a, b) in strokes {
-                self.canvas.line(a, b, colour, width * u);
-            }
-            for &at in &dots {
-                self.canvas.disc(at, width * u / 2.0, colour);
+        let edge = self.edged.then_some((Some(EDGE), LINE + EDGE_WIDTH * 2.0));
+        for (colour, width) in edge.into_iter().chain([(None, LINE)]) {
+            let colour = |i: usize| colour.unwrap_or_else(|| bright(whos[i]));
+            let mut dots = dots.iter().peekable();
+            // Run by run: where the two characters crossed, the last one is on top.
+            for run in runs(whos) {
+                for i in run.clone() {
+                    self.canvas.line(strokes[i].0, strokes[i].1, colour(i), width * u);
+                }
+                while let Some(&(at, i)) = dots.next_if(|d| d.1 < run.end) {
+                    self.canvas.disc(at, width * u / 2.0, colour(i));
+                }
             }
         }
         if self.edged { shapes * 2 } else { shapes }
@@ -217,8 +274,9 @@ impl Scene<'_> {
 
     /// The whole track, bright.
     pub fn whole(&mut self, spots: &[Spot]) -> usize {
-        let (line, _) = self.strokes(spots);
-        self.ink(&line, 0)
+        let (line, joins) = self.strokes(spots);
+        let whos: Vec<Who> = joins.iter().map(|j| spots[j.1].who).collect();
+        self.ink(&line, &whos, 0)
     }
 
     /// The track with the replay `t` seconds after its start. Returns how
@@ -231,19 +289,29 @@ impl Scene<'_> {
             Step::Jump { from, .. } => (from, None),
         };
         let here = here.and_then(|at| self.view.clip(at, self.screen).pixel());
-        let (done, to_go) = self.split(spots, from, here);
+        let line = self.split(spots, from, here);
         let width = LINE * self.unit();
-        for (a, b) in Veil::new(self.screen, MARGIN, width).add(&done) {
-            self.canvas.line(a, b, FADED, width);
+        let mut veil = Veil::new(self.screen, MARGIN, width);
+        // From the last run back: on a road both characters took, the last one shows.
+        for run in runs(line.whos_done()).into_iter().rev() {
+            let colour = faded(line.whos[run.start]);
+            for (a, b) in veil.add(&line.done[run]) {
+                self.canvas.line(a, b, colour, width);
+            }
         }
         // On top: a road taken again later stays bright until the last time.
-        let drawn = done.len() + self.ink(&to_go, done.len());
+        let drawn = line.done.len() + self.ink(&line.to_go, line.whos_to_go(), line.done.len());
         match step {
             Step::Move { at, mode, .. } => {
                 if let Some(p) = self.view.clip(at, self.screen).pixel() {
                     // The legs swing on foot; in a vehicle the figure stands on it.
                     let swing = if mode.on_foot() { (t * 9.0).sin() as f32 } else { 0.0 };
-                    if self.inside(p) { self.figure(p, 1.0, swing, mode, FIGURE) } else { self.pointer(p) }
+                    let who = spots[from].who;
+                    if self.inside(p) {
+                        self.figure(p, 1.0, swing, mode, who, body(who));
+                    } else {
+                        self.pointer(p, body(who));
+                    }
                 }
             }
             Step::Jump { from, k, death } => self.jump(spots[from], spots[from + 1], k, death),
@@ -261,7 +329,9 @@ impl Scene<'_> {
     }
 
     /// First half: the figure vanishes where it was. Second half: it comes
-    /// back where it goes on from. Red, with a cross, for a death.
+    /// back where it goes on from. Red, with a cross, for a death. When the
+    /// other character takes over nobody travelled: one leaves, the other
+    /// comes, without the rings.
     fn jump(&mut self, from: Spot, to: Spot, k: f32, death: bool) {
         let leaving = k < 0.5;
         let part = if leaving { k * 2.0 } else { k * 2.0 - 1.0 };
@@ -269,13 +339,15 @@ impl Scene<'_> {
         let Some(p) = self.view.clip(spot.at, self.screen).pixel().filter(|&p| self.inside(p)) else { return };
         let u = self.unit();
         let red = death && leaving;
-        let mut colour = if red { DEATH } else { BRIGHT };
+        let own = if red { DEATH } else { bright(spot.who) };
         // The ring opens and fades as it leaves, and closes on the new place.
         let open = if leaving { part } else { 1.0 - part };
-        colour[3] = 1.0 - open * 0.8;
-        self.canvas.ring(p, (6.0 + 44.0 * open) * u, colour, 4.0 * u);
-        self.canvas.ring(p, (3.0 + 24.0 * open) * u, colour, 2.0 * u);
-        self.figure(p, 1.0 - open, 0.0, Mode::Foot, if red { DEATH } else { FIGURE });
+        if red || !from.hands_over(&to) {
+            let colour = [own[0], own[1], own[2], 1.0 - open * 0.8];
+            self.canvas.ring(p, (6.0 + 44.0 * open) * u, colour, 4.0 * u);
+            self.canvas.ring(p, (3.0 + 24.0 * open) * u, colour, 2.0 * u);
+        }
+        self.figure(p, 1.0 - open, 0.0, Mode::Foot, spot.who, if red { DEATH } else { body(spot.who) });
         if red {
             let arm = 13.0 * u;
             for (thickness, c) in [(8.0 * u, BLACK), (4.5 * u, DEATH)] {
@@ -285,8 +357,9 @@ impl Scene<'_> {
         }
     }
 
-    /// A small person standing at `p`, `size` from 0 to 1.
-    fn figure(&mut self, p: [f32; 2], size: f32, swing: f32, mode: Mode, colour: Colour) {
+    /// A small person standing at `p`, `size` from 0 to 1: Jason with wide
+    /// shoulders, Lucia slimmer, her hair tied behind.
+    fn figure(&mut self, p: [f32; 2], size: f32, swing: f32, mode: Mode, who: Who, colour: Colour) {
         let u = self.unit() * size * 1.25;
         if u < 0.1 {
             return;
@@ -296,29 +369,49 @@ impl Scene<'_> {
         // Up to the ring when there is one, so no sliver of line shows in between.
         let base = if mode.on_foot() { 7.0 } else { 8.9 };
         self.canvas.disc(p, (base + EDGE_WIDTH) * u, EDGE);
-        self.canvas.disc(p, base * u, BRIGHT);
+        self.canvas.disc(p, base * u, bright(who));
         if !mode.on_foot() {
             self.canvas.ring(p, 11.0 * u, colour, 2.5 * u); // on wheels, on water or in the air
         }
         let step = swing * 5.0;
-        let limbs = [
-            ([0.0, 12.0], [step, 0.0]),
-            ([0.0, 12.0], [-step, 0.0]),
-            ([0.0, 12.0], [0.0, 23.0]),
-            ([0.0, 21.0], [-step - 2.0, 13.0]),
-            ([0.0, 21.0], [step + 2.0, 13.0]),
-        ];
+        // From, to, and how wide.
+        let limbs: &[([f32; 2], [f32; 2], f32)] = if who == Who::Lucia {
+            &[
+                ([-3.0, 30.0], [-7.6, 29.6], 2.6),
+                ([-7.6, 29.6], [-10.0, 25.0], 3.4),
+                ([-10.0, 25.0], [-9.4 - step * 0.4, 19.0], 2.2),
+                ([-1.8, 12.0], [-step - 1.8, 1.0], 3.0),
+                ([1.8, 12.0], [step + 1.8, 1.0], 3.0),
+                ([-1.9, 12.2], [1.9, 12.2], 4.4),
+                ([0.0, 12.0], [0.0, 20.0], 3.8),
+                ([-2.4, 20.6], [2.4, 20.6], 3.0),
+                ([-3.4, 20.4], [-step - 5.6, 13.0], 2.2),
+                ([3.4, 20.4], [step + 5.6, 13.0], 2.2),
+            ]
+        } else {
+            &[
+                ([-2.0, 11.0], [-step - 2.2, 1.0], 3.8),
+                ([2.0, 11.0], [step + 2.2, 1.0], 3.8),
+                ([0.0, 12.5], [0.0, 18.5], 7.4),
+                ([-4.4, 20.0], [4.4, 20.0], 4.6),
+                ([-5.6, 20.0], [-step - 7.6, 12.0], 3.2),
+                ([5.6, 20.0], [step + 7.6, 12.0], 3.2),
+            ]
+        };
         // A dark edge under the whole figure first, so it shows on any map.
         for (extra, c) in [(3.0, BLACK), (0.0, colour)] {
-            for (a, b) in limbs {
-                self.canvas.line(at(a[0], a[1]), at(b[0], b[1]), c, (3.2 + extra) * u);
+            for &(a, b, width) in limbs {
+                self.canvas.line(at(a[0], a[1]), at(b[0], b[1]), c, (width + extra) * u);
+                for end in [a, b] {
+                    self.canvas.disc(at(end[0], end[1]), (width + extra) / 2.0 * u, c);
+                }
             }
             self.canvas.disc(at(0.0, 28.0), (5.0 + extra / 2.0) * u, c);
         }
     }
 
     /// The figure is off the screen, towards `p`: a dot at the edge says where.
-    fn pointer(&mut self, p: [f32; 2]) {
+    fn pointer(&mut self, p: [f32; 2], colour: Colour) {
         let u = self.unit();
         let half = [self.screen[0] / 2.0, self.screen[1] / 2.0];
         let d = [p[0] - half[0], p[1] - half[1]];
@@ -326,7 +419,7 @@ impl Scene<'_> {
         let k = ((half[0] - edge) / d[0].abs().max(1.0)).min((half[1] - edge) / d[1].abs().max(1.0));
         let at = [half[0] + d[0] * k, half[1] + d[1] * k];
         self.canvas.disc(at, 9.0 * u, BLACK);
-        self.canvas.disc(at, 6.5 * u, FIGURE);
+        self.canvas.disc(at, 6.5 * u, colour);
     }
 }
 
@@ -392,7 +485,7 @@ pub mod tests {
     const SCREEN: [f32; 2] = [1920.0, 1200.0];
 
     fn spot(x: f32, t: u64, flags: u8) -> Spot {
-        Spot { at: [x, 0.0, 0.0], t, mode: Mode::Foot, flags }
+        Spot { at: [x, 0.0, 0.0], t, mode: Mode::Foot, flags, who: Who::Unknown }
     }
 
     /// One pixel per metre, (0, 0) in the middle of the screen.
@@ -406,15 +499,15 @@ pub mod tests {
     fn the_whole_line_is_bright_and_stops_at_breaks() {
         let s = [spot(0.0, 0, BREAK), spot(100.0, 1, 0), spot(300.0, 2, BREAK), spot(400.0, 3, 0)];
         let sheet = draw(|scene| { scene.whole(&s); });
-        assert_eq!(sheet.of(BRIGHT), [([960.0, 600.0], [1060.0, 600.0]), ([1260.0, 600.0], [1360.0, 600.0])]);
-        assert_eq!(sheet.dots(BRIGHT), [960.0, 1060.0, 1260.0, 1360.0], "round at both ends");
+        assert_eq!(sheet.of(BLUE), [([960.0, 600.0], [1060.0, 600.0]), ([1260.0, 600.0], [1360.0, 600.0])]);
+        assert_eq!(sheet.dots(BLUE), [960.0, 1060.0, 1260.0, 1360.0], "round at both ends");
     }
 
     #[test]
     fn from_afar_small_steps_merge_into_one_unbroken_line() {
         let s: Vec<Spot> = (0..5000).map(|i| spot(i as f32 * 0.1, i, 0)).collect();
         let sheet = draw(|scene| { scene.whole(&s); });
-        let lines = sheet.of(BRIGHT);
+        let lines = sheet.of(BLUE);
         assert!(lines.len() > 250 && lines.len() < 340, "{}", lines.len());
         assert!(lines.windows(2).all(|w| w[0].1 == w[1].0));
     }
@@ -425,7 +518,7 @@ pub mod tests {
         let s: Vec<Spot> = (0..200_000_u64)
             .map(|i| {
                 let a = i as f32 * 0.01;
-                Spot { at: [a.cos() * 230.0, a.sin() * 230.0, 0.0], t: i, mode: Mode::Car, flags: 0 }
+                Spot { at: [a.cos() * 230.0, a.sin() * 230.0, 0.0], t: i, mode: Mode::Car, flags: 0, who: Who::Unknown }
             })
             .collect();
         let mut step = STEP;
@@ -444,7 +537,7 @@ pub mod tests {
     fn lines_are_cut_at_the_edges_and_those_outside_left_out() {
         let s = [spot(-1e7, 0, BREAK), spot(0.0, 1, 0), spot(5000.0, 2, 0), spot(6000.0, 3, 0)];
         let sheet = draw(|scene| { scene.whole(&s); });
-        assert_eq!(sheet.of(BRIGHT), [([-40.0, 600.0], [960.0, 600.0]), ([960.0, 600.0], [1960.0, 600.0])]);
+        assert_eq!(sheet.of(BLUE), [([-40.0, 600.0], [960.0, 600.0]), ([960.0, 600.0], [1960.0, 600.0])]);
     }
 
     #[test]
@@ -454,7 +547,7 @@ pub mod tests {
         let mut sheet = Sheet::default();
         let s = [spot(0.0, 0, BREAK), spot(200.0, 1, 0), spot(300.0, 2, 0)];
         Scene { view, screen: SCREEN, step: STEP, edged: true, canvas: &mut sheet }.whole(&s);
-        assert_eq!(sheet.of(BRIGHT).len(), 1);
+        assert_eq!(sheet.of(BLUE).len(), 1);
         assert!(sheet.lines.iter().all(|l| l.0.iter().chain(&l.1).all(|v| v.is_finite() && v.abs() < 3000.0)));
     }
 
@@ -463,18 +556,18 @@ pub mod tests {
         let s = [spot(0.0, 0, BREAK), spot(100.0, 10_000, 0), spot(300.0, 20_000, 0)];
         let r = Replay::new(&s, Some(1.0));
         let sheet = draw(|scene| { scene.replay(&s, &r, 5.0); });
-        assert_eq!(sheet.of(FADED), [([960.0, 600.0], [1010.0, 600.0])]);
-        assert_eq!(sheet.of(BRIGHT), [([1010.0, 600.0], [1060.0, 600.0]), ([1060.0, 600.0], [1260.0, 600.0])]);
-        assert!(sheet.discs.iter().any(|d| d.1 == FIGURE && d.0[0].round() == 1010.0), "the figure stands where the colours meet");
+        assert_eq!(sheet.of(faded(Who::Unknown)), [([960.0, 600.0], [1010.0, 600.0])]);
+        assert_eq!(sheet.of(BLUE), [([1010.0, 600.0], [1060.0, 600.0]), ([1060.0, 600.0], [1260.0, 600.0])]);
+        assert!(sheet.discs.iter().any(|d| d.1 == body(Who::Unknown) && d.0[0].round() == 1010.0), "the figure stands where the colours meet");
         // At the end everything is bright again and the figure is gone.
         let sheet = draw(|scene| { scene.replay(&s, &r, 20.0); });
-        assert!(sheet.of(FADED).is_empty() && !sheet.discs.iter().any(|d| d.1 == FIGURE));
+        assert!(sheet.of(faded(Who::Unknown)).is_empty() && !sheet.discs.iter().any(|d| d.1 == body(Who::Unknown)));
     }
 
     #[test]
     fn the_way_done_is_under_the_edge_and_the_edge_under_the_line() {
         // Two roads that cross, the second half replayed.
-        let up = |y: f32, t: u64, flags: u8| Spot { at: [50.0, y, 0.0], t, mode: Mode::Car, flags };
+        let up = |y: f32, t: u64, flags: u8| Spot { at: [50.0, y, 0.0], t, mode: Mode::Car, flags, who: Who::Unknown };
         let s = [spot(0.0, 0, BREAK), spot(100.0, 10_000, 0), up(-50.0, 10_000, BREAK), up(50.0, 20_000, 0)];
         let r = Replay::new(&s, Some(1.0));
         let sheet = draw(|scene| { scene.replay(&s, &r, 5.0); });
@@ -482,16 +575,16 @@ pub mod tests {
             let at: Vec<usize> = (0..sheet.lines.len()).filter(|&i| sheet.lines[i].2 == c).collect();
             (at[0], at[at.len() - 1])
         };
-        assert!(place(FADED).1 < place(EDGE).0 && place(EDGE).1 < place(BRIGHT).0);
-        assert_eq!((BRIGHT[3], EDGE[3]), (1.0, 1.0), "nothing adds up where lines cross");
-        assert_eq!(sheet.of(EDGE), sheet.of(BRIGHT));
+        assert!(place(faded(Who::Unknown)).1 < place(EDGE).0 && place(EDGE).1 < place(BLUE).0);
+        assert_eq!((BLUE[3], EDGE[3]), (1.0, 1.0), "nothing adds up where lines cross");
+        assert_eq!(sheet.of(EDGE), sheet.of(BLUE));
     }
 
     #[test]
     fn both_parts_meet_at_the_figure_and_the_rest_keeps_its_shape() {
         // A winding road of small steps, seen from so far that points are skipped.
         let s: Vec<Spot> = (0..400_u64)
-            .map(|i| Spot { at: [i as f32 - 200.0, (i as f32 * 0.07).sin() * 30.0, 0.0], t: i * 1000, mode: Mode::Car, flags: 0 })
+            .map(|i| Spot { at: [i as f32 - 200.0, (i as f32 * 0.07).sin() * 30.0, 0.0], t: i * 1000, mode: Mode::Car, flags: 0, who: Who::Unknown })
             .collect();
         let r = Replay::new(&s, Some(1.0));
         for step in [STEP, STEP_MAX] {
@@ -501,7 +594,7 @@ pub mod tests {
             for i in 1..200 {
                 let Step::Move { from, at, .. } = r.at(&s, i as f64 * 1.93) else { panic!("not moving") };
                 let here = scene.view.clip(at, SCREEN).pixel().unwrap();
-                let (done, to_go) = scene.split(&s, from, Some(here));
+                let Split { done, to_go, .. } = scene.split(&s, from, Some(here));
                 // No hole: each part goes on from the one before, up to the figure and from it.
                 let all: Vec<Stroke> = done.iter().chain(&to_go).copied().collect();
                 assert!(all.windows(2).all(|w| w[0].1 == w[1].0));
@@ -522,7 +615,7 @@ pub mod tests {
         let scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, canvas: &mut sheet };
         for (x, sizes) in [(-1400.0, (0, 1)), (0.0, (1, 1)), (1400.0, (1, 0))] {
             let here = scene.view.clip([x, 0.0, 0.0], SCREEN).pixel();
-            let (done, to_go) = scene.split(&s, 0, here);
+            let Split { done, to_go, .. } = scene.split(&s, 0, here);
             assert_eq!((done.len(), to_go.len()), sizes, "figure at {x}");
         }
     }
@@ -532,7 +625,7 @@ pub mod tests {
         let s = [spot(0.0, 0, BREAK), spot(100.0, 1, 0), spot(300.0, 2, BREAK), spot(400.0, 3, 0)];
         let mut sheet = Sheet::default();
         let scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, canvas: &mut sheet };
-        let (done, to_go) = scene.split(&s, 1, None);
+        let Split { done, to_go, .. } = scene.split(&s, 1, None);
         assert_eq!((done.len(), to_go.len(), to_go[0].0), (1, 1, [1260.0, 600.0]));
     }
 
@@ -550,7 +643,7 @@ pub mod tests {
     #[test]
     fn a_very_long_line_goes_without_its_edge_and_does_not_blink() {
         let zigzag = |n: u64| -> Vec<Spot> {
-            (0..n).map(|i| Spot { at: [(i % 2) as f32 * 50.0, 0.0, 0.0], t: i, mode: Mode::Car, flags: 0 }).collect()
+            (0..n).map(|i| Spot { at: [(i % 2) as f32 * 50.0, 0.0, 0.0], t: i, mode: Mode::Car, flags: 0, who: Who::Unknown }).collect()
         };
         let mut sheet = Sheet::default();
         let mut scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, canvas: &mut sheet };
@@ -567,7 +660,7 @@ pub mod tests {
 
     #[test]
     fn a_jump_leaves_one_place_and_arrives_at_the_other_and_a_death_is_red() {
-        for (flag, colour) in [(0, BRIGHT), (crate::track::DEATH, DEATH)] {
+        for (flag, colour) in [(0, BLUE), (crate::track::DEATH, DEATH)] {
             let s = [spot(-200.0, 0, BREAK), spot(-100.0, 1_000, flag), spot(400.0, 1_000, BREAK), spot(500.0, 2_000, 0)];
             let r = Replay::new(&s, Some(1.0));
             let leaving = draw(|scene| { scene.replay(&s, &r, 1.0 + 0.9 * 0.25); });
@@ -577,8 +670,68 @@ pub mod tests {
             let arriving = draw(|scene| { scene.replay(&s, &r, 1.0 + 0.9 * 0.75); });
             assert_eq!(arriving.rings[0].0, [1360.0, 600.0]);
             // No line joins the two places.
-            assert!(leaving.of(BRIGHT).iter().chain(&arriving.of(FADED)).all(|l| l.1[0] <= 860.0 || l.0[0] >= 1360.0 || l.0 == l.1));
+            assert!(leaving.of(BLUE).iter().chain(&arriving.of(faded(Who::Unknown))).all(|l| l.1[0] <= 860.0 || l.0[0] >= 1360.0 || l.0 == l.1));
         }
+    }
+
+    fn by(who: Who, x: f32, y: f32, t: u64, flags: u8) -> Spot {
+        Spot { at: [x, y, 0.0], who, ..spot(0.0, t, flags) }
+    }
+
+    #[test]
+    fn where_the_two_characters_cross_the_last_one_is_on_top_and_seen_through_once() {
+        // Lucia along a road, Jason along the same one, then Lucia elsewhere.
+        let (jason, lucia) = (Who::Jason, Who::Lucia);
+        let s = [
+            by(lucia, 0.0, 0.0, 0, BREAK),
+            by(lucia, 300.0, 0.0, 1_000, 0),
+            by(jason, 100.0, 0.0, 1_000, BREAK),
+            by(jason, 200.0, 0.0, 2_000, 0),
+            by(lucia, 0.0, 200.0, 2_000, BREAK),
+            by(lucia, 300.0, 200.0, 12_000, 0),
+        ];
+        let sheet = draw(|scene| { scene.whole(&s); });
+        let colours: Vec<Colour> = sheet.lines.iter().map(|l| l.2).collect();
+        assert_eq!(colours, [EDGE, EDGE, EDGE, PEACH, BLUE, PEACH]);
+        assert_eq!((sheet.dots(BLUE), sheet.dots(PEACH)), (vec![1060.0, 1160.0], vec![960.0, 1260.0, 960.0, 1260.0]));
+        // Both ways done: the road shows Jason where he went, Lucia on each side.
+        let r = Replay::new(&s, Some(1.0));
+        let sheet = draw(|scene| { scene.replay(&s, &r, r.length() - 5.0); });
+        assert_eq!(sheet.of(faded(jason)), [([1060.0, 600.0], [1160.0, 600.0])]);
+        let road: Vec<_> = sheet.of(faded(lucia)).into_iter().filter(|l| l.0[1] == 600.0).collect();
+        assert_eq!(road.len(), 2, "{road:?}");
+        assert!(road[0].1[0] < 1060.0 && road[1].0[0] > 1160.0, "{road:?}");
+        assert_eq!(sheet.of(PEACH), [([1110.0, 400.0], [1260.0, 400.0])]);
+    }
+
+    #[test]
+    fn one_character_leaves_and_the_other_comes_without_the_rings_of_a_jump() {
+        let s = [
+            by(Who::Lucia, -200.0, 0.0, 0, BREAK),
+            by(Who::Lucia, -100.0, 0.0, 1_000, 0),
+            by(Who::Jason, 400.0, 0.0, 1_000, BREAK),
+            by(Who::Jason, 500.0, 0.0, 2_000, 0),
+        ];
+        let r = Replay::new(&s, Some(1.0));
+        for (k, who, other, x) in [(0.25, Who::Lucia, Who::Jason, 860.0), (0.75, Who::Jason, Who::Lucia, 1360.0)] {
+            let sheet = draw(|scene| { scene.replay(&s, &r, 1.0 + 0.9 * k); });
+            assert!(sheet.rings.is_empty());
+            assert!(sheet.dots(body(other)).is_empty());
+            let around = sheet.dots(body(who));
+            assert!(!around.is_empty() && around.iter().all(|at| (at - x).abs() < 20.0), "{around:?}");
+        }
+        // Killed, then the other one: the death shows.
+        let mut s = s;
+        s[1].flags = crate::track::DEATH;
+        let sheet = draw(|scene| { scene.replay(&s, &r, 1.0 + 0.9 * 0.25); });
+        assert_eq!(sheet.rings.len(), 2);
+    }
+
+    #[test]
+    fn the_two_figures_have_their_own_shape() {
+        let figure = |who| draw(|scene| scene.figure([960.0, 600.0], 1.0, 0.0, Mode::Foot, who, DEATH)).of(DEATH);
+        assert_ne!(figure(Who::Jason), figure(Who::Lucia));
+        assert_eq!(figure(Who::Jason), figure(Who::Unknown));
     }
 
     #[test]

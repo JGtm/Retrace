@@ -12,8 +12,9 @@
 //!   16 altitude units per metre (4)            18 zeros
 //! Point, 14 bytes: x i32, y i32 (position units), time since the point
 //! before u16 (time units; 0 after a break; a wait of more than 109 minutes
-//! is stored as 109 minutes), mode u8, flags u8, altitude i16 (altitude
-//! units; -32768 when it is not known).
+//! is stored as 109 minutes), mode u8, flags u8 (bit 0: break, bit 1: death,
+//! bits 2 and 3: who was played, 0 when it is not known), altitude i16
+//! (altitude units; -32768 when it is not known).
 //!
 //! Version 1 had no altitude: 12 bytes per point, fields 0. The map in 3D
 //! places a point by its altitude, so a version 1 file is converted when it
@@ -43,6 +44,40 @@ const V1_POINT_LEN: usize = 12;
 pub const BREAK: u8 = 1;
 /// The player died here.
 pub const DEATH: u8 = 2;
+/// Where `Who` is in the flags of the file.
+const WHO_SHIFT: u8 = 2;
+const WHO_MASK: u8 = 3 << WHO_SHIFT;
+
+/// The character played.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Who {
+    /// Recorded before version 0.5.0, or the game did not say.
+    #[default]
+    Unknown = 0,
+    Jason = 1,
+    Lucia = 2,
+}
+
+impl Who {
+    /// From what the game answers for the character played: the hash of
+    /// "player_jason" or "player_lucia".
+    pub fn from_hash(hash: u32) -> Self {
+        match hash {
+            0x072B_3FF4 => Self::Jason,
+            0xD058_819F => Self::Lucia,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn from_flags(flags: u8) -> Self {
+        match (flags & WHO_MASK) >> WHO_SHIFT {
+            1 => Self::Jason,
+            2 => Self::Lucia,
+            _ => Self::Unknown,
+        }
+    }
+}
 
 /// How the player got to a point from the one before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +118,9 @@ pub struct Point {
     /// point of the file when read.
     pub t: u64,
     pub mode: Mode,
+    /// BREAK and DEATH.
     pub flags: u8,
+    pub who: Who,
 }
 
 pub fn header() -> [u8; HEADER_LEN] {
@@ -174,7 +211,7 @@ impl Encoder {
         b[4..8].copy_from_slice(&((p.y * scale).round() as i32).to_le_bytes());
         b[8..10].copy_from_slice(&dt.to_le_bytes());
         b[10] = p.mode as u8;
-        b[11] = flags;
+        b[11] = flags | (p.who as u8) << WHO_SHIFT;
         let altitude = match p.z {
             Some(z) if z.is_finite() => {
                 (z * f32::from(ALTITUDE_UNITS_PER_METRE)).round().clamp(f32::from(NO_ALTITUDE + 1), f32::from(i16::MAX)) as i16
@@ -205,7 +242,8 @@ pub fn decode(bytes: &[u8]) -> Option<Vec<Point>> {
                 z: (altitude != NO_ALTITUDE).then(|| f32::from(altitude) / f32::from(l.altitude_units_per_metre)),
                 t,
                 mode: Mode::from_u8(b[10]),
-                flags: b[11],
+                flags: b[11] & !WHO_MASK,
+                who: Who::from_flags(b[11]),
             }
         })
         .collect();
@@ -305,7 +343,7 @@ mod tests {
     use super::*;
 
     fn point(x: f32, y: f32, t: u64, flags: u8) -> Point {
-        Point { x, y, z: Some(12.25), t, mode: Mode::Car, flags }
+        Point { x, y, z: Some(12.25), t, mode: Mode::Car, flags, who: Who::Unknown }
     }
 
     /// A file as version 1 wrote it: 12 bytes per point, no altitude.
@@ -344,6 +382,20 @@ mod tests {
         }
         // Times count from the first point, in tenths of a second.
         assert_eq!(read.iter().map(|p| p.t).collect::<Vec<_>>(), [0, 1_200, 4_900]);
+    }
+
+    #[test]
+    fn who_was_played_is_kept_beside_the_marks() {
+        let written: Vec<Point> = [(Who::Unknown, BREAK), (Who::Jason, BREAK | DEATH), (Who::Lucia, BREAK), (Who::Lucia, 0)]
+            .into_iter()
+            .map(|(who, flags)| Point { who, ..point(0.0, 0.0, 0, flags) })
+            .collect();
+        let bytes = file_of(&written);
+        let read: Vec<(Who, u8)> = decode(&bytes).unwrap().iter().map(|p| (p.who, p.flags)).collect();
+        assert_eq!(read, written.iter().map(|p| (p.who, p.flags)).collect::<Vec<_>>());
+        // What older files hold there, and the place of the two bits, do not change.
+        let marks: Vec<u8> = bytes[HEADER_LEN..].chunks_exact(POINT_LEN).map(|b| b[11]).collect();
+        assert_eq!(marks, [1, 0b0111, 0b1001, 0b1000]);
     }
 
     #[test]

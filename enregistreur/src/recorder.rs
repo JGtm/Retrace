@@ -6,7 +6,7 @@
 //! hairpin gives many, and no corner is cut. Distances count the altitude:
 //! a climb or a dive is followed like a bend.
 
-use crate::track::{BREAK, DEATH, Mode, Point};
+use crate::track::{BREAK, DEATH, Mode, Point, Who};
 
 /// One reading of the player's position, altitude included: the map in 3D
 /// places a point by its altitude.
@@ -18,6 +18,7 @@ pub struct Sample {
     /// Milliseconds since the session started.
     pub t: u64,
     pub mode: Mode,
+    pub who: Who,
 }
 
 /// How far, in metres, the drawn line may be from where the player went.
@@ -85,6 +86,13 @@ impl Recorder {
             self.emit(s, BREAK);
             return;
         };
+        if s.who != anchor.who {
+            // The other character, even standing next to this one: another way.
+            self.flush();
+            self.cut = false;
+            self.emit(s, BREAK);
+            return;
+        }
         if self.cut {
             self.cut = false;
             let near = dist(anchor, s) <= RESUME_RADIUS;
@@ -162,7 +170,7 @@ impl Recorder {
     }
 
     fn emit(&mut self, s: Sample, flags: u8) {
-        self.out.push(Point { x: s.x, y: s.y, z: Some(s.z), t: s.t, mode: s.mode, flags });
+        self.out.push(Point { x: s.x, y: s.y, z: Some(s.z), t: s.t, mode: s.mode, flags, who: s.who });
         self.anchor = Some(s);
     }
 
@@ -224,7 +232,7 @@ mod tests {
 
     impl Drive {
         fn new(mode: Mode) -> Self {
-            let now = Sample { x: 100.0, y: -50.0, z: 0.0, t: 0, mode };
+            let now = Sample { x: 100.0, y: -50.0, z: 0.0, t: 0, mode, who: Who::Lucia };
             let mut d = Self { recorder: Recorder::default(), seen: Vec::new(), now, heading: 0.0 };
             d.read();
             d
@@ -257,7 +265,7 @@ mod tests {
     }
 
     fn as_sample(p: &Point) -> Sample {
-        Sample { x: p.x, y: p.y, z: p.z.unwrap_or(0.0), t: p.t, mode: p.mode }
+        Sample { x: p.x, y: p.y, z: p.z.unwrap_or(0.0), t: p.t, mode: p.mode, who: p.who }
     }
 
     /// The farthest a reading is from the line drawn through the points. A
@@ -520,6 +528,24 @@ mod tests {
         d.go(2.0, 2.0, 0.0);
         let flags: Vec<_> = d.points().iter().map(|p| p.flags).collect();
         assert_eq!(flags, [BREAK, 0, 0, 0, BREAK, 0]);
+    }
+
+    #[test]
+    fn the_other_character_starts_another_way_even_from_the_same_place() {
+        for cut in [false, true] {
+            let mut d = Drive::new(Mode::Foot);
+            d.go(2.0, 2.0, 0.0);
+            let left = d.now;
+            if cut {
+                d.recorder.cut();
+            }
+            d.now.who = Who::Jason;
+            d.go(2.0, 2.0, 0.0);
+            let points = d.points();
+            assert!(near(&points[1], left), "the way of the first one goes to its end");
+            let kept: Vec<_> = points.iter().map(|p| (p.who, p.flags)).collect();
+            assert_eq!(kept, [(Who::Lucia, BREAK), (Who::Lucia, 0), (Who::Jason, BREAK), (Who::Jason, 0)]);
+        }
     }
 
     #[test]

@@ -22,7 +22,7 @@ use commun::{Arg, Entity, Script, call, call_bool, call_entity, call_float, call
 use crumbs::Crumbs;
 use recorder::{Recorder, Sample, Tolerance};
 use std::collections::VecDeque;
-use track::{Encoder, Mode, Point, TrackFile};
+use track::{Encoder, Mode, Point, TrackFile, Who};
 
 // Ids from ViceHook's sdk/inc/natives.h, with its confidence for each.
 const GET_ENTITY_COORDS: u64 = 0x6C660BB25792A0F9; // [corroborated]
@@ -36,6 +36,7 @@ const IS_PED_SWIMMING: u64 = 0xED6A4B3D621CD89C; // [corroborated]
 const IS_THIS_MODEL_A_BOAT: u64 = 0xA48BC4EA86630383; // [corroborated]
 const IS_PLAYER_TELEPORT_ACTIVE: u64 = 0x787C014AF7A11514; // [corroborated]
 const IS_PLAYER_SWITCH_IN_PROGRESS: u64 = 0xAD6886E212DF34E0; // [corroborated]
+const GET_PLAYER_CHARACTER_HASH: u64 = 0x6BB683FC651CCE47; // answered Lucia in game on 21/12/2026
 const BLIP_ADD_FOR_COORDS: u64 = 0x09692FFDAAB262AC; // [corroborated]
 const SET_BLIP_COORDS: u64 = 0x1DC2B631B0098B0A; // [corroborated]
 const REMOVE_BLIP: u64 = 0xB8555AB50D3C3625; // [corroborated]
@@ -150,6 +151,8 @@ struct Mod {
     ped: Option<Entity>,
     dead: bool,
     mode: Mode,
+    /// None until the game was asked.
+    who: Option<Who>,
     last: Option<Sample>,
     written: usize,
     /// Encoded points the file did not take yet.
@@ -159,6 +162,10 @@ struct Mod {
     next_write: u64,
     next_report: u64,
     write_failed: bool,
+}
+
+fn who_is_played() -> Who {
+    Who::from_hash(call(GET_PLAYER_CHARACTER_HASH, &[Arg::Int(0)])[0] as u32)
 }
 
 fn mode_of(ped: Entity) -> Mode {
@@ -205,8 +212,8 @@ impl Script for Mod {
             match self.last {
                 _ if !self.cfg.actif => {}
                 Some(s) => log(&format!(
-                    "{} points ecrits depuis le lancement ; joueur en ({:.0}, {:.0}), mode {:?}",
-                    self.written, s.x, s.y, s.mode
+                    "{} points ecrits depuis le lancement ; joueur en ({:.0}, {:.0}), mode {:?}, {:?}",
+                    self.written, s.x, s.y, s.mode, s.who
                 )),
                 None => log("aucune position lue depuis le lancement"),
             }
@@ -237,6 +244,7 @@ impl Mod {
             ped: None,
             dead: false,
             mode: Mode::Foot,
+            who: None,
             last: None,
             written: 0,
             unwritten: Vec::new(),
@@ -282,6 +290,9 @@ impl Mod {
             || ped != self.ped
             || call_bool(IS_PLAYER_TELEPORT_ACTIVE, &[])
             || call_bool(IS_PLAYER_SWITCH_IN_PROGRESS, &[]);
+        if ped != self.ped {
+            self.who = None;
+        }
         self.ped = ped;
         let Some(ped) = ped.filter(|_| self.cfg.actif && !moving_by_itself) else {
             // A loading screen, another character, a teleport: not a way travelled.
@@ -298,7 +309,15 @@ impl Mod {
             self.next_mode = now + MODE_EVERY;
             self.mode = mode_of(ped);
         }
-        let sample = Sample { x, y, z, t: now, mode: self.mode };
+        let who = match who_is_played() {
+            // No answer this time: it is still the same ped.
+            Who::Unknown => self.who.unwrap_or_default(),
+            known => known,
+        };
+        if self.who.replace(who) != Some(who) {
+            log(&format!("personnage joue : {who:?}"));
+        }
+        let sample = Sample { x, y, z, t: now, mode: self.mode, who };
         self.last = Some(sample);
         let dead = call_bool(IS_ENTITY_DEAD, &[Arg::Entity(ped)]);
         if dead && !self.dead {
@@ -390,7 +409,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let mut state = Mod::new(Some(TrackFile::new(path.clone())));
         for i in 0..40 {
-            state.recorder.push(Sample { x: i as f32 * 2.0, y: 5.0, z: 0.0, t: i * 50, mode: Mode::Car });
+            state.recorder.push(Sample { x: i as f32 * 2.0, y: 5.0, z: 0.0, t: i * 50, mode: Mode::Car, who: Who::Jason });
         }
         assert!(state.stop());
         let points = track::decode(&std::fs::read(&path).unwrap()).unwrap();
@@ -402,8 +421,8 @@ mod tests {
     #[test]
     fn the_map_keeps_only_the_last_dots_waiting() {
         let mut dots = MapDots::new(&Config { carte_points: 5, carte_espacement: 10.0, ..Config::read(&Reglages::default()) });
-        dots.feed(&Point { x: 0.0, y: 0.0, z: None, t: 0, mode: Mode::Car, flags: track::BREAK });
-        dots.feed(&Point { x: 200.0, y: 0.0, z: None, t: 0, mode: Mode::Car, flags: 0 });
+        dots.feed(&Point { x: 0.0, y: 0.0, z: None, t: 0, mode: Mode::Car, flags: track::BREAK, who: Who::Jason });
+        dots.feed(&Point { x: 200.0, y: 0.0, z: None, t: 0, mode: Mode::Car, flags: 0, who: Who::Jason });
         assert_eq!(dots.waiting.len(), 5);
         assert_eq!(dots.waiting.back(), Some(&[200.0, 0.0]));
     }

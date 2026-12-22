@@ -17,10 +17,12 @@ Ouvrir la carte. Le trajet n'est jamais affiché tant qu'on ne le demande pas.
 | Maintenir pendant la lecture | Avance rapide : quatre fois plus vite, jusqu'à ce qu'on relâche |
 | Maintenir le reste du temps | Masque le trajet |
 
-Le trait est bleu clair, bordé de sombre comme les icônes de la carte. Pendant la lecture, un personnage refait le chemin :
+Le chemin de Jason est bleu clair, celui de Lucia est pêche, tous deux bordés de sombre comme les icônes de la carte. Pendant
+la lecture, un petit personnage refait le chemin, avec la silhouette et la couleur de celui qui était joué :
 ce qui reste à parcourir est vif, ce qui est déjà refait est transparent. Une route reprise plus tard reste vive jusqu'au
 dernier passage.
 Une téléportation montre des anneaux au départ et à l'arrivée ; une mort est en rouge avec une croix.
+Quand on change de personnage, l'un s'efface et l'autre apparaît, sans anneaux.
 
 ## Les deux parties
 
@@ -65,6 +67,7 @@ Les réglages gardent leur premier nom, `trajet_`, pour ne pas perdre les choix 
 |---|---|---|
 | `trajet_actif` | 1 | 0 arrête l'enregistrement |
 | `trajet_trace` | 1 | 0 : jamais sur la carte |
+| `trajet_personnage_joue` | 0 | 0 : Jason et Lucia, dans l'ordre du temps ; 1 : seulement le personnage joué |
 | `trajet_animation` | 0 | 1 : la lecture démarre dès l'affichage |
 | `trajet_vitesse` | 0 | Combien de fois plus vite que dans le jeu ; 0 fait tenir tout le trajet en 45 secondes au plus |
 | `trajet_tolerance_pied`, `trajet_tolerance_vehicule` | 1 et 2,5 | Écart maximal entre la ligne et le chemin réel, en mètres |
@@ -86,7 +89,8 @@ Les réglages gardent leur premier nom, `trajet_`, pour ne pas perdre les choix 
 ## Limites connues
 
 - Un seul fichier, quelle que soit la sauvegarde chargée.
-- Le personnage joué n'est pas noté.
+- Les points enregistrés avant la version 0.5.0 ne disent pas qui était joué : ils sont en bleu, et restent affichés avec
+  « Personnage joué ».
 - Après le rechargement d'une sauvegarde, le chemin fait depuis cette sauvegarde reste affiché.
 - Un saut de moins de 15 m à pied, ou de 50 m en véhicule, est relié par un trait droit.
 - Un taxi et un déplacement de mission se voient comme une téléportation.
