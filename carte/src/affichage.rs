@@ -9,11 +9,14 @@ use crate::lecture::{Replay, Spot, dist, spots};
 use crate::track::{self, BREAK, Mode, Point, Who};
 use commun::reglages::Reglages;
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// An open map whose view could not be read for this long, in seconds, counts
 /// as closed. Less does not hide the track.
 const CLOSED_AFTER: f64 = 1.0;
+/// While the game is not found in memory, it is looked for this often, in seconds.
+const LOOK_EVERY: f64 = 1.0;
+const TRACK_FILE: &str = "Retrace.trk";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
@@ -138,8 +141,10 @@ pub struct Display {
     reglages: Reglages,
     size: Size,
     delay: Delay,
-    known: bool,
-    warned: bool,
+    /// Where the game is in memory, once found.
+    game: Option<u64>,
+    /// When to look for it again. None: not looked for yet.
+    next_look: Option<f64>,
     /// When the map was last seen, while it is open.
     seen: Option<f64>,
     button: Button,
@@ -159,16 +164,16 @@ pub struct Display {
 }
 
 impl Display {
-    /// `mods` is the folder of ReglagesMods.ini and Retrace.trk.
+    /// `mods` is the folder of ReglagesMods.ini, and of Retrace.trk until `recorded_in`.
     pub fn new(mods: PathBuf) -> Self {
         Self {
             settings_file: mods.join(commun::SETTINGS_FILE),
-            track_file: mods.join("Retrace.trk"),
+            track_file: mods.join(TRACK_FILE),
             reglages: Reglages::default(),
             size: Size::default(),
             delay: Delay::default(),
-            known: false,
-            warned: false,
+            game: None,
+            next_look: None,
             seen: None,
             button: Button::default(),
             second: Button::default(),
@@ -199,14 +204,15 @@ impl Display {
         if !settings.line {
             return self.close();
         }
-        if !self.known {
-            self.known = cadrage::known_version(mem);
-            if !self.known {
-                let first = !std::mem::replace(&mut self.warned, true);
-                return first.then(|| "version du jeu inconnue, rien n'est trace".to_owned());
+        if self.game.is_none() && self.next_look.is_none_or(|next| now >= next) {
+            let first = self.next_look.replace(now + LOOK_EVERY).is_none();
+            self.game = cadrage::find_game(mem);
+            if self.game.is_none() && first {
+                return Some("version du jeu inconnue, rien n'est trace".to_owned());
             }
         }
-        let seen = match cadrage::read(mem) {
+        let base = self.game?;
+        let seen = match cadrage::read(mem, base) {
             Map::Closed => return self.close(),
             Map::Open(mut view) => self.size.apply(&mut view, screen).then_some(view),
             Map::Unread => None,
@@ -282,6 +288,23 @@ impl Display {
         self.step = next_step(self.step, shapes);
         self.cost.shapes = self.cost.shapes.max(shapes);
         line
+    }
+
+    /// Where the game is in memory, once found.
+    pub fn game(&self) -> Option<u64> {
+        self.game
+    }
+
+    /// Reads the track in the recorder's folder, given here, once there is one.
+    /// ViceHook may load the recorder from a temporary copy, whose folder has none:
+    /// the track is then still read in `mods`. True when the folder is taken.
+    pub fn recorded_in(&mut self, folder: &Path) -> bool {
+        let file = folder.join(TRACK_FILE);
+        let there = file.is_file();
+        if there {
+            self.track_file = file;
+        }
+        there
     }
 
     /// Whether the track is on the map.
@@ -636,6 +659,27 @@ mod tests {
         assert!(frame(&mut d, &g, 1.0, &Tail::default()).1.unwrap().contains("version du jeu inconnue"));
         let (sheet, line) = frame(&mut d, &g, 2.0, &Tail::default());
         assert!(line.is_none() && sheet.lines.is_empty());
+        // The game comes later: it is found then, not only at the first look.
+        assert_eq!(d.game(), None);
+        assert_eq!(frame(&mut d, &game(), 3.0, &Tail::default()).1.unwrap(), "carte ouverte");
+        assert!(d.game().is_some());
+    }
+
+    #[test]
+    fn the_track_is_the_one_beside_the_recorder() {
+        let (old, new) = (Folder::new("ancien", "", &[(0.0, 0)]), Folder::new("nouveau", "", &[(0.0, 0), (100.0, 60_000)]));
+        let mut d = Display::new(old.0.clone());
+        assert!(d.recorded_in(&new.0));
+        assert!(tap(&mut d, &game(), 1.0, &Tail::default()).1.unwrap().starts_with("trajet affiche : 2 points"));
+    }
+
+    #[test]
+    fn a_recorder_folder_without_a_track_is_not_taken() {
+        let (mods, copy) = (Folder::new("mods", "", &[(0.0, 0), (100.0, 60_000)]), Folder::new("copie", "", &[(0.0, 0)]));
+        std::fs::remove_file(copy.0.join(TRACK_FILE)).unwrap();
+        let mut d = Display::new(mods.0.clone());
+        assert!(!d.recorded_in(&copy.0));
+        assert!(tap(&mut d, &game(), 1.0, &Tail::default()).1.unwrap().starts_with("trajet affiche : 2 points"));
     }
 
     #[test]

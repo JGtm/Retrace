@@ -151,6 +151,7 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn LoadLibraryW(name: *const u16) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    fn K32EnumProcessModules(process: *mut c_void, modules: *mut u64, len: u32, needed: *mut u32) -> i32;
     fn GetCurrentProcess() -> *mut c_void;
     fn ReadProcessMemory(process: *mut c_void, from: *const c_void, to: *mut c_void, len: usize, read: *mut usize) -> i32;
 }
@@ -170,6 +171,10 @@ static ATLAS: OnceLock<Box<Atlas>> = OnceLock::new();
 static ATLAS_TRIES: AtomicU32 = AtomicU32::new(2400);
 /// The font last drawn with, to log a change: 0 none yet, 1 VISE's, 2 the game's.
 static FONT_DRAWN: AtomicU8 = AtomicU8::new(0);
+/// The recorder was found, see `find_recorder`.
+static RECORDER: AtomicBool = AtomicBool::new(false);
+/// Where the game is in memory was logged.
+static PLACE_SAID: AtomicBool = AtomicBool::new(false);
 /// The mods folder is beside the game's program, like VISE's plugins folder.
 static DISPLAY: LazyLock<Mutex<Display>> = LazyLock::new(|| {
     let game = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("mods")));
@@ -230,6 +235,21 @@ impl Memory for Own {
             ReadProcessMemory(GetCurrentProcess(), address as *const c_void, out.as_mut_ptr().cast(), out.len(), &mut read)
         };
         ok != 0 && read == out.len()
+    }
+
+    fn modules(&self) -> Vec<u64> {
+        let mut list = vec![0_u64; 1024];
+        loop {
+            let (len, mut needed) = ((list.len() * size_of::<u64>()) as u32, 0);
+            // SAFETY: Windows writes at most `len` bytes in `list`.
+            if unsafe { K32EnumProcessModules(GetCurrentProcess(), list.as_mut_ptr(), len, &mut needed) } == 0 {
+                return Vec::new();
+            }
+            list.resize(needed as usize / size_of::<u64>(), 0);
+            if needed <= len {
+                return list;
+            }
+        }
     }
 }
 
@@ -374,13 +394,19 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const DrawApi) {
         display.french = FRENCH.load(Ordering::Relaxed);
         let now = START.elapsed().as_secs_f64();
         let line = display.frame(&Own, now, [api.width, api.height], &mut overlay, &|| buttons(now), |f| f(&lock(&TAIL)));
-        if display.track_shown() {
-            retenue::prepare(&Own, cadrage::BASE);
+        let place = display.game();
+        if let Some(base) = place.filter(|_| display.track_shown()) {
+            retenue::prepare(&Own, base);
         }
         // A pad only the game can read keeps its X: here it would do nothing.
         retenue::keep(display.keeps_second() && lock(&PAD).0.is_some());
         display.took(before.elapsed().as_secs_f64());
         drop(display);
+        if let Some(base) = place
+            && !PLACE_SAID.swap(true, Ordering::Relaxed)
+        {
+            log(LOG_INFO, &format!("jeu trouve en {base:#x}"));
+        }
         match retenue::news() {
             Some(Ok(())) => log(LOG_INFO, "touche X : reservee a la lecture quand elle tourne"),
             Some(Err(why)) => log(LOG_INFO, &format!("touche X : laissee au jeu ({why:?}), Y seul")),
@@ -447,6 +473,19 @@ fn ask_atlas() {
     }
 }
 
+/// The track is read beside the recorder: mods or plugins, as it was installed.
+fn find_recorder() {
+    if RECORDER.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(folder) = commun::folder_of("Retrace.asi")
+        && lock(&DISPLAY).recorded_in(&folder)
+    {
+        RECORDER.store(true, Ordering::Relaxed);
+        log(LOG_INFO, &format!("trajet lu dans le dossier {}", folder.file_name().unwrap_or_default().display()));
+    }
+}
+
 unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
     guarded(|| {
         let mut since = lock(&SINCE_READ);
@@ -458,6 +497,7 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
         if let Some((at, who)) = player() {
             lock(&TAIL).push(at, START.elapsed().as_millis() as u64, who);
             ask_atlas();
+            find_recorder();
             if let Some(answer) = native(GET_CURRENT_LANGUAGE, &[]) {
                 FRENCH.store(answer[0] as u32 == LANGUAGE_FRENCH, Ordering::Relaxed);
             }
@@ -540,6 +580,16 @@ mod tests {
         assert!(Own.read(source.as_ptr() as u64, &mut out));
         assert_eq!(out, source);
         assert!(!Own.read(0x10, &mut out));
+    }
+
+    #[test]
+    fn the_modules_of_this_program_are_listed() {
+        let modules = Own.modules();
+        // Each starts as a program does, and the system's own library is always there.
+        let mut start = [0; 2];
+        assert!(modules.len() > 2 && modules.iter().all(|&at| Own.read(at, &mut start) && start == *b"MZ"));
+        assert!(commun::folder_of("kernel32.dll").is_some_and(|folder| folder.ends_with("System32") || folder.ends_with("SYSTEM32")));
+        assert_eq!(commun::folder_of("absent-retrace.dll"), None);
     }
 
     #[test]

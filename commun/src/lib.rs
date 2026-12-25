@@ -212,6 +212,14 @@ fn module_path(module: HMODULE) -> Option<PathBuf> {
     (n > 0 && n < wide.len()).then(|| PathBuf::from(String::from_utf16_lossy(&wide[..n])))
 }
 
+/// The folder of a module already loaded, by its file name. None when it is not loaded.
+pub fn folder_of(name: &str) -> Option<PathBuf> {
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: A plain question to Windows; the name ends with a zero.
+    let module = unsafe { GetModuleHandleW(wide.as_ptr()) };
+    (!module.is_null()).then(|| module_path(module)).flatten()?.parent().map(PathBuf::from)
+}
+
 // ---- The mod's script ----
 
 /// A mod's script, run by [`run`].

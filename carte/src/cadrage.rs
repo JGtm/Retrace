@@ -3,7 +3,7 @@
 //! The memory reads and the maths come from Leonida-Map-Tracker
 //! (native-overlay/src/native_map_cam.cpp, MIT licence, LeonidaInteractiveMap
 //! Contributors and Dimouch-Mod), rewritten here. The addresses are those of
-//! game version 1.0.2.1: `known_version` checks it before anything is read.
+//! game version 1.0.2.1: `find_game` checks it before anything is read.
 //!
 //! Two things were settled in the game on 21/12/2026: a point goes at its own
 //! altitude (at the altitude of the map's centre it slides in the 3D view),
@@ -12,8 +12,9 @@
 
 use std::collections::VecDeque;
 
-/// Where the game is in memory.
-pub const BASE: u64 = 0x1_4000_0000;
+/// Where the game asks to be in memory. VODKA 0.8 puts it there, 0.9 where
+/// Windows wants: see `find_game`.
+const USUAL_BASE: u64 = 0x1_4000_0000;
 const RVA_MAP: u64 = 0x074F_C260;
 /// Table of the game's channels; the map camera listens to channel 0x23.
 const RVA_CHANNELS: u64 = 0x07F0_0518;
@@ -45,6 +46,10 @@ pub const NEAR: f32 = 1e-4;
 /// Reads the game's memory. False when it is not readable.
 pub trait Memory {
     fn read(&self, address: u64, out: &mut [u8]) -> bool;
+    /// Where the programs and libraries loaded by Windows start.
+    fn modules(&self) -> Vec<u64> {
+        Vec::new()
+    }
 }
 
 /// Columns one after the other, as in the game.
@@ -159,13 +164,15 @@ fn pointer_at(mem: &dyn Memory, address: u64) -> Option<u64> {
     pointer(u64_at(&bytes::<8>(mem, address)?, 0))
 }
 
-pub fn known_version(mem: &dyn Memory) -> bool {
-    bytes::<8>(mem, BASE + RVA_MARK) == Some(MARK)
+/// Where the game is in memory. None when it is not the version known here.
+pub fn find_game(mem: &dyn Memory) -> Option<u64> {
+    let known = |&base: &u64| bytes::<8>(mem, base + RVA_MARK) == Some(MARK);
+    Some(USUAL_BASE).filter(known).or_else(|| mem.modules().into_iter().find(known))
 }
 
 /// The map's camera, among those that listen to the channel: its address and its view.
-fn camera(mem: &dyn Memory) -> Option<(u64, u64)> {
-    let table = pointer_at(mem, BASE + RVA_CHANNELS)?;
+fn camera(mem: &dyn Memory, base: u64) -> Option<(u64, u64)> {
+    let table = pointer_at(mem, base + RVA_CHANNELS)?;
     let head = bytes::<12>(mem, table + 0x20)?;
     let (slots, count) = (pointer(u64_at(&head, 0))?, u32_at(&head, 8));
     if count == 0 || count > 65_536 {
@@ -198,8 +205,8 @@ fn camera(mem: &dyn Memory) -> Option<(u64, u64)> {
     None
 }
 
-fn read_view(mem: &dyn Memory) -> Option<View> {
-    let (cam, ctx) = camera(mem)?;
+fn read_view(mem: &dyn Memory, base: u64) -> Option<View> {
+    let (cam, ctx) = camera(mem, base)?;
     if bytes::<1>(mem, ctx + VIEW_VALID)? != [1] {
         return None;
     }
@@ -224,12 +231,13 @@ fn read_view(mem: &dyn Memory) -> Option<View> {
     None
 }
 
-pub fn read(mem: &dyn Memory) -> Map {
-    let open = pointer_at(mem, BASE + RVA_MAP).and_then(|map| bytes::<1>(mem, map + MAP_OPEN)) == Some([1]);
+/// `base` comes from `find_game`.
+pub fn read(mem: &dyn Memory, base: u64) -> Map {
+    let open = pointer_at(mem, base + RVA_MAP).and_then(|map| bytes::<1>(mem, map + MAP_OPEN)) == Some([1]);
     if !open {
         return Map::Closed;
     }
-    read_view(mem).map_or(Map::Unread, Map::Open)
+    read_view(mem, base).map_or(Map::Unread, Map::Open)
 }
 
 /// The last views with their times, to draw with the one of a few game frames
@@ -313,6 +321,7 @@ pub mod tests {
     #[derive(Default)]
     pub struct Fake {
         blocks: RefCell<Vec<(u64, Vec<u8>)>>,
+        modules: Vec<u64>,
     }
 
     impl Memory for Fake {
@@ -323,6 +332,10 @@ pub mod tests {
                 out.copy_from_slice(found);
                 true
             })
+        }
+
+        fn modules(&self) -> Vec<u64> {
+            self.modules.clone()
         }
     }
 
@@ -344,11 +357,16 @@ pub mod tests {
 
         /// A game with the map open: `size` pixels, centred on `centre`, `scale` pixels per metre, north up.
         pub fn game(size: [f32; 2], centre: [f32; 3], scale: f32) -> Self {
-            let g = Self::default();
+            Self::game_at(USUAL_BASE, size, centre, scale)
+        }
+
+        /// The same, put elsewhere in memory, among other modules.
+        pub fn game_at(base: u64, size: [f32; 2], centre: [f32; 3], scale: f32) -> Self {
+            let g = Self { modules: vec![0x7FF6_0000_0000, base, 0x7FFD_0000_0000], ..Self::default() };
             for (at, len) in [
-                (BASE + RVA_MARK, 8),
-                (BASE + RVA_MAP, 8),
-                (BASE + RVA_CHANNELS, 8),
+                (base + RVA_MARK, 8),
+                (base + RVA_MAP, 8),
+                (base + RVA_CHANNELS, 8),
                 (MANAGER, 0x440),
                 (0x2100_0000, 0x40),
                 (0x2100_1000, 64 * 8),
@@ -361,15 +379,15 @@ pub mod tests {
                 g.block(at, len);
             }
             let ptr = |at: u64, to: u64| g.set(at, &to.to_le_bytes());
-            g.set(BASE + RVA_MARK, &MARK);
-            ptr(BASE + RVA_MAP, MANAGER);
-            ptr(BASE + RVA_CHANNELS, 0x2100_0000);
+            g.set(base + RVA_MARK, &MARK);
+            ptr(base + RVA_MAP, MANAGER);
+            ptr(base + RVA_CHANNELS, 0x2100_0000);
             ptr(0x2100_0020, 0x2100_1000);
             g.set(0x2100_0028, &64_u32.to_le_bytes());
             ptr(0x2100_1000 + 0x23 * 8, 0x2100_2000);
             g.set(0x2100_2000, &CHANNEL.to_le_bytes());
             ptr(0x2100_2008, CAMERA + CAMERA_FROM_LINK);
-            ptr(CAMERA, BASE + 0x1000);
+            ptr(CAMERA, base + 0x1000);
             g.set(CAMERA + 0x153, &[1]);
             g.set(CAMERA + 0x155, &[1]);
             ptr(CAMERA + CAMERA_VIEW as u64, CONTEXT);
@@ -423,10 +441,22 @@ pub mod tests {
     #[test]
     fn the_centre_falls_in_the_middle_and_north_is_up() {
         let g = Fake::game(SCREEN, [-850.0, 420.0, 12.0], 2.0);
-        assert!(known_version(&g));
-        let Map::Open(v) = read(&g) else { panic!("not read") };
+        assert_eq!(find_game(&g), Some(USUAL_BASE));
+        let Map::Open(v) = read(&g, USUAL_BASE) else { panic!("not read") };
         assert_eq!(v.clip([-850.0, 420.0, 12.0], SCREEN).pixel(), Some([960.0, 600.0]));
         assert_eq!(v.clip([-650.0, 520.0, 12.0], SCREEN).pixel(), Some([1360.0, 400.0]));
+    }
+
+    #[test]
+    fn the_game_is_found_wherever_windows_put_it() {
+        let base = 0x7FFC_B64D_0000;
+        let g = Fake::game_at(base, SCREEN, [-850.0, 420.0, 12.0], 2.0);
+        assert_eq!(find_game(&g), Some(base));
+        let Map::Open(v) = read(&g, base) else { panic!("not read") };
+        assert_eq!(v.clip([-850.0, 420.0, 12.0], SCREEN).pixel(), Some([960.0, 600.0]));
+        // Another version there: nothing is taken for the game.
+        g.set(base + RVA_MARK, &[0; 8]);
+        assert_eq!(find_game(&g), None);
     }
 
     #[test]
@@ -437,7 +467,7 @@ pub mod tests {
         for (at, m) in [(0x000, shift(1.0, 0.0)), (0x040, grow(2.0)), (0x080, shift(0.0, 5.0)), (0x200, grow(3.0))] {
             g.matrix(at, &m);
         }
-        let Map::Open(v) = read(&g) else { panic!("not read") };
+        let Map::Open(v) = read(&g, USUAL_BASE) else { panic!("not read") };
         // (1, 1), one to the right, doubled, five down, tripled.
         assert_eq!(v.clip([1.0, 1.0, 0.0], v.size).pixel(), Some([12.0, 21.0]));
     }
@@ -464,11 +494,11 @@ pub mod tests {
     fn a_closed_map_a_missing_camera_and_unreadable_memory_are_told_apart() {
         let g = Fake::game(SCREEN, [0.0; 3], 1.0);
         g.set(CAMERA + 0x153, &[0]);
-        assert_eq!(read(&g), Map::Unread);
+        assert_eq!(read(&g, USUAL_BASE), Map::Unread);
         g.open(false);
-        assert_eq!(read(&g), Map::Closed);
-        assert_eq!(read(&Fake::default()), Map::Closed);
-        assert!(!known_version(&Fake::default()));
+        assert_eq!(read(&g, USUAL_BASE), Map::Closed);
+        assert_eq!(read(&Fake::default(), USUAL_BASE), Map::Closed);
+        assert_eq!(find_game(&Fake::default()), None);
     }
 
     /// The map slides by 10 per frame, a frame every 20 ms, from time 1.

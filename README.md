@@ -39,7 +39,7 @@ The words on the map are in French when the game is in French, and in English in
 
 ## Requirements
 
-- GTA VI 1.0.2.1 with VODKA. On any other version of the game, nothing is drawn.
+- GTA VI 1.0.2.1 with VODKA 0.8 or 0.9 (0.9 needs Retrace 0.10.2 or later). On any other version of the game, nothing is drawn.
 - ViceHook 0.9.0 for the recorder, and VISE 0.9.5 or later for the map.
 - An Xbox controller or a compatible one, or a keyboard. A PlayStation controller must show up as an Xbox one (Steam, DS4Windows).
 
@@ -53,7 +53,8 @@ Download the zip from the [releases](https://github.com/JGtm/Retrace/releases). 
 
 There is nothing else to set. To remove the mod, delete those two files.
 
-Your route is saved in `mods\Retrace.trk`. Delete that file to start again from nothing.
+Your route is saved in `Retrace.trk`, next to `Retrace.asi`: in `mods` with this install. Delete that file to start again from
+nothing.
 
 If something goes wrong, look for `[Retrace]` in `mods\ViceHook.log` and `[RetraceMap]` in `vise.log`. The logs are in French.
 
