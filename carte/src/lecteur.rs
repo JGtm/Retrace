@@ -190,7 +190,7 @@ pub mod tests {
     use crate::track::{BREAK, Mode, Point};
 
     pub fn player(playing: bool) -> Player {
-        let point = |x, t, flags| Point { x, y: 0.0, z: None, t, mode: Mode::Foot, flags, who: Default::default() };
+        let point = |x, t, flags| Point { x, y: 0.0, z: None, t, mode: Mode::Foot, flags, who: Default::default(), vehicle: Default::default() };
         // 40 seconds, at real speed.
         let s = spots(&[point(0.0, 0, BREAK), point(100.0, 40_000, 0)], 0.0);
         Player::new(Replay::new(&s, Some(1.0)), playing)

@@ -6,7 +6,7 @@ use crate::cadrage::{self, Delay, Map, Memory, Size};
 use crate::dessin::{Canvas, STEP, Scene, next_step};
 use crate::lecteur::{Button, Player, Press};
 use crate::lecture::{Replay, Spot, dist, spots};
-use crate::track::{self, BREAK, Mode, Point, Who};
+use crate::track::{self, BREAK, Mode, Point, Vehicle, Who};
 use commun::reglages::Reglages;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -30,6 +30,8 @@ pub struct Settings {
     pub recording: bool,
     /// Only the way of the character being played, not both.
     pub played_only: bool,
+    /// Times the usual width of the line.
+    pub thick: f32,
 }
 
 impl Settings {
@@ -41,6 +43,7 @@ impl Settings {
             speed: (speed > 0.0).then_some(f64::from(speed)),
             recording: r.bool("trajet_actif", true),
             played_only: r.bool("trajet_personnage_joue", false),
+            thick: r.number("trajet_epaisseur", 1.0, 0.5, 2.0),
         }
     }
 }
@@ -48,7 +51,7 @@ impl Settings {
 /// The last positions of the player. The recorder writes every 10 seconds
 /// and only when the path bends: without this the line would stop short.
 #[derive(Default)]
-pub struct Tail(VecDeque<([f32; 3], u64, Who)>);
+pub struct Tail(VecDeque<([f32; 3], u64, Who, bool)>);
 
 const TAIL_KEPT: usize = 2000;
 /// Between two positions a quarter of a second apart, more is a jump, in metres.
@@ -63,14 +66,15 @@ const TAIL_WRITTEN: u64 = 20_000;
 const TAIL_LATE: u64 = 500;
 
 impl Tail {
-    pub fn push(&mut self, at: [f32; 3], now_ms: u64, who: Who) {
+    /// `riding`: the player is in or on a vehicle.
+    pub fn push(&mut self, at: [f32; 3], now_ms: u64, who: Who, riding: bool) {
         // No answer this time: still the same one, as in the recorder.
         let who = if who == Who::Unknown { self.played() } else { who };
-        let same = |last: &([f32; 3], u64, Who)| last.2 == who && dist(last.0, at) < 1.0;
+        let same = |last: &([f32; 3], u64, Who, bool)| last.2 == who && dist(last.0, at) < 1.0;
         if !at.iter().all(|v| v.is_finite()) || self.0.back().is_some_and(same) {
             return;
         }
-        self.0.push_back((at, now_ms, who));
+        self.0.push_back((at, now_ms, who, riding));
         while self.0.len() > TAIL_KEPT {
             self.0.pop_front();
         }
@@ -101,14 +105,20 @@ impl Tail {
         let start = self.0.get(from.saturating_sub(1)).map_or(0, |p| p.1);
         let mut before = same.map(|i| (self.0[i].0, self.0[i].2));
         let base = last.map_or(0, |l| l.t);
+        // On from the file, in the same car until the player leaves it: the
+        // first point on foot may take a while to be written.
+        let mut ride = same.and(last).map_or((Mode::Foot, Vehicle::default()), |l| (l.mode, l.vehicle));
         self.0
             .iter()
             .skip(from)
-            .map(|&(at, t, who)| {
+            .map(|&(at, t, who, riding)| {
                 let linked = before.is_some_and(|b| b.1 == who && dist(b.0, at) <= TAIL_JUMP);
                 before = Some((at, who));
                 let flags = if linked { 0 } else { BREAK };
-                Point { x: at[0], y: at[1], z: Some(at[2]), t: base + t.saturating_sub(start), mode: Mode::Foot, flags, who }
+                if !linked || !riding {
+                    ride = (Mode::Foot, Vehicle::default());
+                }
+                Point { x: at[0], y: at[1], z: Some(at[2]), t: base + t.saturating_sub(start), mode: ride.0, flags, who, vehicle: ride.1 }
             })
             .collect()
     }
@@ -136,9 +146,12 @@ struct Cost {
 }
 
 pub struct Display {
-    settings_file: PathBuf,
+    /// The settings files, the first one going over the other: in plugins,
+    /// beside this mod, and in mods. The game's menu writes in the folder it
+    /// was installed in, which may not be the one of the recorder.
+    files: [(PathBuf, Reglages); 2],
+    settings: Settings,
     track_file: PathBuf,
-    reglages: Reglages,
     size: Size,
     delay: Delay,
     /// Where the game is in memory, once found.
@@ -164,12 +177,12 @@ pub struct Display {
 }
 
 impl Display {
-    /// `mods` is the folder of ReglagesMods.ini, and of Retrace.trk until `recorded_in`.
+    /// `mods` is the folder of Retrace.trk until `recorded_in`, beside the plugins folder.
     pub fn new(mods: PathBuf) -> Self {
         Self {
-            settings_file: mods.join(commun::SETTINGS_FILE),
+            files: [mods.with_file_name("plugins"), mods.clone()].map(|dir| (dir.join(commun::SETTINGS_FILE), Reglages::default())),
+            settings: Settings::read(&Reglages::default()),
             track_file: mods.join(TRACK_FILE),
-            reglages: Reglages::default(),
             size: Size::default(),
             delay: Delay::default(),
             game: None,
@@ -199,8 +212,13 @@ impl Display {
         input: &dyn Fn() -> Input,
         tail: impl Fn(&mut dyn FnMut(&Tail)),
     ) -> Option<String> {
-        self.reglages.refresh(&self.settings_file, (now * 1000.0) as u64);
-        let settings = Settings::read(&self.reglages);
+        let ms = (now * 1000.0) as u64;
+        // Both are looked at, whether or not the first one changed.
+        let changed = self.files.each_mut().map(|(path, values)| values.refresh(path, ms));
+        if changed.contains(&true) {
+            self.settings = Settings::read(&self.files[0].1.over(&self.files[1].1));
+        }
+        let settings = self.settings;
         if !settings.line {
             return self.close();
         }
@@ -278,7 +296,7 @@ impl Display {
             barre::hint(canvas, screen, input.shown, words);
             return line;
         };
-        let mut scene = Scene { view, screen, step: self.step, edged: self.edged, canvas };
+        let mut scene = Scene { view, screen, step: self.step, edged: self.edged, thick: settings.thick, canvas };
         let shapes = scene.replay(spots, &player.replay, player.at);
         self.edged = scene.edged;
         // A press the end of the replay came during does nothing more.
@@ -407,7 +425,7 @@ mod tests {
             let mut bytes = Vec::new();
             for (i, &(x, t)) in xs.iter().enumerate() {
                 let flags = if i == 0 { BREAK } else { 0 };
-                bytes.extend(e.encode(&Point { x, y: 0.0, z: Some(0.0), t, mode: Mode::Foot, flags, who: Who::Unknown }));
+                bytes.extend(e.encode(&Point { x, y: 0.0, z: Some(0.0), t, mode: Mode::Foot, flags, who: Who::Unknown, vehicle: Default::default() }));
             }
             TrackFile::new(dir.join("Retrace.trk")).append(&bytes).unwrap();
             Self(dir)
@@ -454,11 +472,14 @@ mod tests {
 
     #[test]
     fn the_options_are_read_and_nothing_plays_by_itself_by_default() {
-        let on = Settings { line: true, animation: false, speed: None, recording: true, played_only: false };
+        let on = Settings { line: true, animation: false, speed: None, recording: true, played_only: false, thick: 1.0 };
         assert_eq!(Settings::read(&Reglages::default()), on);
-        let r = Reglages::from_text("trajet_trace = 0\ntrajet_animation = 1\ntrajet_vitesse = 20\ntrajet_actif = 0\ntrajet_personnage_joue = 1\n");
-        let other = Settings { line: false, animation: true, speed: Some(20.0), recording: false, played_only: true };
+        let r = Reglages::from_text("trajet_trace = 0\ntrajet_animation = 1\ntrajet_vitesse = 20\ntrajet_actif = 0\ntrajet_personnage_joue = 1\ntrajet_epaisseur = 1,5\n");
+        let other = Settings { line: false, animation: true, speed: Some(20.0), recording: false, played_only: true, thick: 1.5 };
         assert_eq!(Settings::read(&r), other);
+        for wrong in ["0.1", "5", "large"] {
+            assert_eq!(Settings::read(&Reglages::from_text(&format!("trajet_epaisseur = {wrong}"))).thick, 1.0);
+        }
     }
 
     #[test]
@@ -629,15 +650,15 @@ mod tests {
             .iter()
             .enumerate()
             .flat_map(|(i, &(who, x, flags))| {
-                e.encode(&Point { x, y: 0.0, z: Some(0.0), t: i as u64 * 1_000, mode: Mode::Foot, flags, who })
+                e.encode(&Point { x, y: 0.0, z: Some(0.0), t: i as u64 * 1_000, mode: Mode::Foot, flags, who, vehicle: Default::default() })
             })
             .collect();
         TrackFile::new(f.0.join("Retrace.trk")).append(&bytes).unwrap();
         // Jason is played now, next to where Lucia was left.
         let mut tail = Tail::default();
-        tail.push([50.0, 0.0, 0.0], 0, Who::Lucia);
-        tail.push([50.0, 0.0, 0.0], 250, Who::Jason);
-        tail.push([10.0, 0.0, 0.0], 500, Who::Unknown); // no answer this time
+        tail.push([50.0, 0.0, 0.0], 0, Who::Lucia, false);
+        tail.push([50.0, 0.0, 0.0], 250, Who::Jason, false);
+        tail.push([10.0, 0.0, 0.0], 500, Who::Unknown, false); // no answer this time
         assert_eq!((tail.0.len(), tail.played()), (3, Who::Jason));
         let (sheet, line) = tap(&mut Display::new(f.0.clone()), &game(), 1.0, &tail);
         assert!(line.unwrap().contains("les deux personnages"));
@@ -674,6 +695,34 @@ mod tests {
     }
 
     #[test]
+    fn the_menu_may_write_its_settings_in_plugins_at_any_time() {
+        let mods = Folder::new("deux/mods", "trajet_epaisseur = 0.5\ntrajet_personnage_joue = 1\n", &[(0.0, 0), (100.0, 60_000)]);
+        let plugins = mods.0.with_file_name("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        let mut d = Display::new(mods.0.clone());
+        frame(&mut d, &game(), 1.0, &Tail::default());
+        assert_eq!((d.settings.thick, d.settings.played_only), (0.5, true));
+        // The first change in the menu creates the file: it counts, and the rest stays.
+        std::fs::write(plugins.join(commun::SETTINGS_FILE), "trajet_epaisseur = 2\n").unwrap();
+        frame(&mut d, &game(), 3.5, &Tail::default());
+        assert_eq!((d.settings.thick, d.settings.played_only), (2.0, true));
+        let _ = std::fs::remove_dir_all(&plugins);
+    }
+
+    #[test]
+    fn the_recent_part_is_in_the_car_until_the_player_leaves_it() {
+        let car = Vehicle { class: Some(5), model: 7 };
+        let last = Point { x: 0.0, y: 0.0, z: Some(0.0), t: 5_000, mode: Mode::Car, flags: 0, who: Who::Lucia, vehicle: car };
+        let mut tail = Tail::default();
+        for (i, riding) in [true, true, true, false, false].into_iter().enumerate() {
+            tail.push([i as f32 * 5.0, 0.0, 0.0], i as u64 * 250, Who::Lucia, riding);
+        }
+        let ways: Vec<(Mode, Vehicle)> = tail.after(Some(&last), Some(0)).iter().map(|p| (p.mode, p.vehicle)).collect();
+        let foot = (Mode::Foot, Vehicle::default());
+        assert_eq!(ways, [(Mode::Car, car), (Mode::Car, car), foot, foot]);
+    }
+
+    #[test]
     fn a_recorder_folder_without_a_track_is_not_taken() {
         let (mods, copy) = (Folder::new("mods", "", &[(0.0, 0), (100.0, 60_000)]), Folder::new("copie", "", &[(0.0, 0)]));
         std::fs::remove_file(copy.0.join(TRACK_FILE)).unwrap();
@@ -686,10 +735,10 @@ mod tests {
     fn the_line_goes_on_to_the_player_and_a_jump_is_not_joined() {
         let mut tail = Tail::default();
         for (i, x) in [0.0, 0.5, 40.0, 100.0, 140.0, 180.0, 900.0, 940.0].into_iter().enumerate() {
-            tail.push([x, 0.0, 0.0], i as u64 * 250, Who::Unknown);
+            tail.push([x, 0.0, 0.0], i as u64 * 250, Who::Unknown, false);
         }
         assert_eq!(tail.0.len(), 7, "standing still adds nothing");
-        let last = Point { x: 101.0, y: 0.0, z: None, t: 5_000, mode: Mode::Foot, flags: 0, who: Who::Unknown };
+        let last = Point { x: 101.0, y: 0.0, z: None, t: 5_000, mode: Mode::Foot, flags: 0, who: Who::Unknown, vehicle: Default::default() };
         let more: Vec<(f32, u64, u8)> = tail.after(Some(&last), Some(750)).iter().map(|p| (p.x, p.t, p.flags)).collect();
         assert_eq!(more, [(140.0, 5_250, 0), (180.0, 5_500, 0), (900.0, 5_750, BREAK), (940.0, 6_000, 0)]);
         // The file ends far from here: the recent part stands on its own.
@@ -702,13 +751,13 @@ mod tests {
         // There and back since the last writing: both ways are kept.
         let mut back = Tail::default();
         for (i, x) in [0.0, 100.0, 600.0, 1100.0, 600.0, 101.0, 50.0].into_iter().enumerate() {
-            back.push([x, 0.0, 0.0], 30_000 + i as u64 * 4_000, Who::Unknown);
+            back.push([x, 0.0, 0.0], 30_000 + i as u64 * 4_000, Who::Unknown, false);
         }
         assert_eq!(back.after(Some(&last), Some(36_000)).len(), 5);
         // Back to life 60 m away, written at once: the way to the death is not drawn again.
         let mut respawn = Tail::default();
         for (i, x) in [0.0, 20.0, 40.0, 100.0, 110.0].into_iter().enumerate() {
-            respawn.push([x, 0.0, 0.0], 10_000 + i as u64 * 250, Who::Unknown);
+            respawn.push([x, 0.0, 0.0], 10_000 + i as u64 * 250, Who::Unknown, false);
         }
         let arrival = Point { x: 99.0, flags: BREAK, ..last };
         let more: Vec<(f32, u8)> = respawn.after(Some(&arrival), Some(10_700)).iter().map(|p| (p.x, p.flags)).collect();
@@ -716,7 +765,7 @@ mod tests {
         // In through a door, and out by the same one: the inside is not drawn again.
         let mut door = Tail::default();
         for (i, x) in [90.0, 98.9, 150.0, 155.0, 152.0, 101.0, 112.0].into_iter().enumerate() {
-            door.push([x, 0.0, 0.0], 10_000 + i as u64 * 1_000, Who::Unknown);
+            door.push([x, 0.0, 0.0], 10_000 + i as u64 * 1_000, Who::Unknown, false);
         }
         let more: Vec<f32> = door.after(Some(&arrival), Some(14_900)).iter().map(|p| p.x).collect();
         assert_eq!(more, [112.0]);

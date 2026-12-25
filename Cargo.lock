@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "retrace"
-version = "0.5.0"
+version = "0.6.1"
 dependencies = [
  "commun",
  "windows-sys",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "retrace-carte"
-version = "0.10.2"
+version = "0.12.2"
 dependencies = [
  "commun",
 ]

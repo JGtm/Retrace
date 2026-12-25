@@ -18,11 +18,11 @@ pub mod recorder;
 pub mod track;
 
 use commun::reglages::Reglages;
-use commun::{Arg, Entity, Script, call, call_bool, call_entity, call_float, call_vec3, log, player_ped};
+use commun::{Arg, Entity, Script, call, call_bool, call_entity, call_float, call_int, call_vec3, log, player_ped};
 use crumbs::Crumbs;
 use recorder::{Recorder, Sample, Tolerance};
 use std::collections::VecDeque;
-use track::{Encoder, Mode, Point, TrackFile, Who};
+use track::{Encoder, Mode, Point, TrackFile, Vehicle, Who};
 
 // Ids from ViceHook's sdk/inc/natives.h, with its confidence for each.
 const GET_ENTITY_COORDS: u64 = 0x6C660BB25792A0F9; // [corroborated]
@@ -30,6 +30,7 @@ const IS_ENTITY_DEAD: u64 = 0x18AFB44582A4E077; // [corroborated]
 const IS_ENTITY_IN_AIR: u64 = 0xB68DFF497791C813; // [corroborated]
 const GET_ENTITY_HEIGHT_ABOVE_GROUND: u64 = 0x5F709C16F2C4A451; // [verified-medium]
 const GET_ENTITY_MODEL: u64 = 0x6DEF2C9A2589560C; // [corroborated]
+const GET_VEHICLE_CLASS: u64 = 0xB9A1D69F41F0839E; // read in the game's code by the VISE project
 const GET_VEHICLE_PED_IS_USING: u64 = 0xE5D157829F6B52FE; // [corroborated]
 const IS_PED_ON_ANY_BIKE: u64 = 0x94C74948338D2A83; // [corroborated]
 const IS_PED_SWIMMING: u64 = 0xED6A4B3D621CD89C; // [corroborated]
@@ -56,6 +57,13 @@ const WRITE_EVERY: u64 = 10_000;
 const REPORT_EVERY: u64 = 60_000;
 /// A vehicle off the ground and this high is flying, in metres.
 const FLYING_ABOVE: f32 = 25.0;
+/// The classes the game has, from 0, and those that tell the way of moving.
+const CLASSES: i32 = 30;
+const MOTORCYCLE: u8 = 8;
+const BICYCLE: u8 = 13;
+const BOAT: u8 = 14;
+const HELICOPTER: u8 = 15;
+const PLANE: u8 = 16;
 /// Dots put on the map per frame at most.
 const DOTS_PER_FRAME: usize = 4;
 /// Points kept for another try when the file cannot be written: an hour of play.
@@ -151,6 +159,7 @@ struct Mod {
     ped: Option<Entity>,
     dead: bool,
     mode: Mode,
+    vehicle: Vehicle,
     /// None until the game was asked.
     who: Option<Who>,
     last: Option<Sample>,
@@ -168,12 +177,29 @@ fn who_is_played() -> Who {
     Who::from_hash(call(GET_PLAYER_CHARACTER_HASH, &[Arg::Int(0)])[0] as u32)
 }
 
-fn mode_of(ped: Entity) -> Mode {
+/// How the player moves, and what they ride.
+fn mode_of(ped: Entity) -> (Mode, Vehicle) {
     let vehicle = call_entity(GET_VEHICLE_PED_IS_USING, &[Arg::Entity(ped), Arg::Bool(false)]);
     if !vehicle.valid() {
-        return if call_bool(IS_PED_SWIMMING, &[Arg::Entity(ped)]) { Mode::Swim } else { Mode::Foot };
+        let mode = if call_bool(IS_PED_SWIMMING, &[Arg::Entity(ped)]) { Mode::Swim } else { Mode::Foot };
+        return (mode, Vehicle::default());
     }
-    let model = call(GET_ENTITY_MODEL, &[Arg::Entity(vehicle)])[0] & 0xFFFF_FFFF;
+    // All 64 bits: with half of them the game does not find the model.
+    let model = call(GET_ENTITY_MODEL, &[Arg::Entity(vehicle)])[0];
+    let class = call_int(GET_VEHICLE_CLASS, &[Arg::Entity(vehicle)]);
+    // A native that failed returns zeros, and 0 is a class: the model tells.
+    let class = (model != 0 && (0..CLASSES).contains(&class)).then_some(class as u8);
+    let mode = match class {
+        Some(BOAT) => Mode::Boat,
+        Some(HELICOPTER | PLANE) => Mode::Air,
+        Some(MOTORCYCLE | BICYCLE) => Mode::Bike,
+        _ => mode_by_looks(ped, vehicle, model),
+    };
+    (mode, Vehicle { class, model })
+}
+
+/// For the classes that hold all sorts, as the police or the army.
+fn mode_by_looks(ped: Entity, vehicle: Entity, model: u64) -> Mode {
     if call_bool(IS_THIS_MODEL_A_BOAT, &[Arg::Raw(model)]) {
         Mode::Boat
     } else if call_bool(IS_ENTITY_IN_AIR, &[Arg::Entity(vehicle)])
@@ -244,6 +270,7 @@ impl Mod {
             ped: None,
             dead: false,
             mode: Mode::Foot,
+            vehicle: Vehicle::default(),
             who: None,
             last: None,
             written: 0,
@@ -307,7 +334,12 @@ impl Mod {
         }
         if now >= self.next_mode {
             self.next_mode = now + MODE_EVERY;
-            self.mode = mode_of(ped);
+            let before = self.vehicle;
+            (self.mode, self.vehicle) = mode_of(ped);
+            if self.vehicle != before && self.vehicle != Vehicle::default() {
+                let class = self.vehicle.class.map_or("inconnue".to_owned(), |c| c.to_string());
+                log(&format!("vehicule : classe {class}, modele {:#018X}, mode {:?}", self.vehicle.model, self.mode));
+            }
         }
         let who = match who_is_played() {
             // No answer this time: it is still the same ped.
@@ -317,7 +349,7 @@ impl Mod {
         if self.who.replace(who) != Some(who) {
             log(&format!("personnage joue : {who:?}"));
         }
-        let sample = Sample { x, y, z, t: now, mode: self.mode, who };
+        let sample = Sample { x, y, z, t: now, mode: self.mode, who, vehicle: self.vehicle };
         self.last = Some(sample);
         let dead = call_bool(IS_ENTITY_DEAD, &[Arg::Entity(ped)]);
         if dead && !self.dead {
@@ -409,7 +441,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let mut state = Mod::new(Some(TrackFile::new(path.clone())));
         for i in 0..40 {
-            state.recorder.push(Sample { x: i as f32 * 2.0, y: 5.0, z: 0.0, t: i * 50, mode: Mode::Car, who: Who::Jason });
+            state.recorder.push(Sample { x: i as f32 * 2.0, y: 5.0, z: 0.0, t: i * 50, mode: Mode::Car, who: Who::Jason, vehicle: Vehicle::default() });
         }
         assert!(state.stop());
         let points = track::decode(&std::fs::read(&path).unwrap()).unwrap();
@@ -421,8 +453,8 @@ mod tests {
     #[test]
     fn the_map_keeps_only_the_last_dots_waiting() {
         let mut dots = MapDots::new(&Config { carte_points: 5, carte_espacement: 10.0, ..Config::read(&Reglages::default()) });
-        dots.feed(&Point { x: 0.0, y: 0.0, z: None, t: 0, mode: Mode::Car, flags: track::BREAK, who: Who::Jason });
-        dots.feed(&Point { x: 200.0, y: 0.0, z: None, t: 0, mode: Mode::Car, flags: 0, who: Who::Jason });
+        dots.feed(&Point { x: 0.0, y: 0.0, z: None, t: 0, mode: Mode::Car, flags: track::BREAK, who: Who::Jason, vehicle: Vehicle::default() });
+        dots.feed(&Point { x: 200.0, y: 0.0, z: None, t: 0, mode: Mode::Car, flags: 0, who: Who::Jason, vehicle: Vehicle::default() });
         assert_eq!(dots.waiting.len(), 5);
         assert_eq!(dots.waiting.back(), Some(&[200.0, 0.0]));
     }

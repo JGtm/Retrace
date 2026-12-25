@@ -4,7 +4,7 @@
 //! (fast travel, a new session, a respawn, the other character) takes a fixed time on screen,
 //! whatever the speed: it is an effect, not a journey.
 
-use crate::track::{BREAK, DEATH, Mode, Point, Who};
+use crate::track::{BREAK, DEATH, Mode, Point, Vehicle, Who};
 
 /// A point of the track, ready to draw.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -15,6 +15,9 @@ pub struct Spot {
     pub mode: Mode,
     pub flags: u8,
     pub who: Who,
+    pub vehicle: Vehicle,
+    /// The way to here goes east rather than west: a vehicle faces that side.
+    pub east: bool,
 }
 
 impl Spot {
@@ -35,6 +38,7 @@ impl Spot {
 pub fn spots(points: &[Point], fallback: f32) -> Vec<Spot> {
     let known: Vec<(usize, f32)> = points.iter().enumerate().filter_map(|(i, p)| p.z.map(|z| (i, z))).collect();
     let mut next = 0;
+    let east = facing(points);
     points
         .iter()
         .enumerate()
@@ -49,9 +53,47 @@ pub fn spots(points: &[Point], fallback: f32) -> Vec<Spot> {
                 (Some(one), None) | (None, Some(one)) => one.1,
                 (None, None) => fallback,
             };
-            Spot { at: [p.x, p.y, z], t: p.t, mode: p.mode, flags: p.flags, who: p.who }
+            Spot { at: [p.x, p.y, z], t: p.t, mode: p.mode, flags: p.flags, who: p.who, vehicle: p.vehicle, east: east[i] }
         })
         .collect()
+}
+
+/// A way has to come back this far, in metres, to turn a vehicle round: on a
+/// road going north it would flip at each bend.
+const TURN: f32 = 30.0;
+
+/// For each point, whether the way there goes east.
+fn facing(points: &[Point]) -> Vec<bool> {
+    let mut east = vec![true; points.len()];
+    // The farthest points west and east since the last turn or break, and the side now.
+    let (mut west_end, mut east_end, mut side) = (0, 0, None);
+    for (i, p) in points.iter().enumerate() {
+        if p.flags & BREAK != 0 {
+            (west_end, east_end, side) = (i, i, None);
+        }
+        if p.x <= points[west_end].x {
+            west_end = i;
+        }
+        if p.x >= points[east_end].x {
+            east_end = i;
+        }
+        // It turned where it was the farthest, not where that is noticed.
+        let turned = if side != Some(true) && p.x - points[west_end].x > TURN {
+            Some((west_end, true))
+        } else if side != Some(false) && points[east_end].x - p.x > TURN {
+            Some((east_end, false))
+        } else {
+            None
+        };
+        if let Some((from, to)) = turned {
+            east[from + 1..=i].fill(to);
+            side = Some(to);
+            (west_end, east_end) = (i, i);
+        } else {
+            east[i] = side.unwrap_or(true);
+        }
+    }
+    east
 }
 
 pub fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -167,7 +209,7 @@ mod tests {
     use super::*;
 
     fn point(x: f32, z: Option<f32>, t: u64, flags: u8) -> Point {
-        Point { x, y: 0.0, z, t, mode: Mode::Foot, flags, who: Who::Unknown }
+        Point { x, y: 0.0, z, t, mode: Mode::Foot, flags, who: Who::Unknown, vehicle: Vehicle::default() }
     }
 
     #[test]
@@ -245,5 +287,18 @@ mod tests {
         let r = Replay::new(&short, None);
         assert_eq!((r.speed, r.length()), (1.0, 20.0));
         assert_eq!(Replay::new(&[], None).at(&[], 0.0), Step::Done);
+    }
+
+    #[test]
+    fn a_vehicle_faces_the_way_it_goes_and_a_bend_does_not_turn_it() {
+        let side = |xs: &[f32]| facing(&xs.iter().map(|&x| point(x, None, 0, 0)).collect::<Vec<_>>());
+        // West from the start, then back: it turns at the end of the road.
+        assert_eq!(side(&[0.0, -20.0, -60.0, -100.0, -90.0, -40.0])[1..], [false, false, false, true, true]);
+        // A road going north, that winds.
+        assert_eq!(side(&[0.0, 40.0, 25.0, 41.0, 20.0, 45.0])[1..], [true; 5]);
+        // After a break the side before does not count.
+        let mut p: Vec<Point> = [0.0, -100.0, 500.0, 510.0].iter().map(|&x| point(x, None, 0, 0)).collect();
+        p[2].flags = BREAK;
+        assert_eq!(facing(&p)[1..], [false, true, true]);
     }
 }

@@ -3,18 +3,25 @@
 **See everywhere you have been in GTA VI, drawn on the game's own map, and watch it play back.** It is the Hero's Path of
 Zelda, for Jason and Lucia.
 
+![In the game: the routes of Jason, in blue, and Lucia, in peach, on the map around Port Gellhorn, with a small car on the line](docs/map.png)
+
+*In the game, on the real map: Jason in blue, Lucia in peach.*
+
 ![Animation: the route appears on the map, then a small Lucia and a small Jason replay it in turn](docs/replay.gif)
 
-*Drawn outside the game by the mod's own code, on a made-up map. In the game, it is on the real map.*
+*The replay, drawn outside the game by the mod's own code, on a made-up map.*
 
 ## What it does
 
 - **Records your route while you play** story mode, on foot, by car, by boat or in the air.
 - **Draws it on the pause menu's map** when you press a button. It stays hidden the rest of the time.
-- **Replays it** in the order you played it, with a small figure walking the line.
+- **Replays it** in the order you played it, with a small figure walking the line, or in the vehicle you were in: a sedan,
+  an SUV, a pickup, a bus, a motorcycle, a motocross, a boat, a helicopter... There are 22 of them.
 - **Tells Jason from Lucia.** Jason is blue, Lucia is peach, and each has their own figure.
 
-![The figures and the effects: Lucia on foot, Jason in a vehicle, the part already replayed, a character switch, a death, a respawn](docs/effects.png)
+![The figures and the effects: Lucia on foot, Jason on a motorcycle, the part already replayed, a character switch, a death, a respawn](docs/effects.png)
+
+![The 22 vehicles: sedan, sports car, SUV, pickup, off-roader, buggy, van, truck, bus, police car, golf cart, motorcycle, motocross, quad, bicycle, boat, jet ski, airboat, kayak, helicopter, plane, train](docs/vehicles.png)
 
 - What is left to replay is bright. What has been replayed is see-through.
 - When a character dies, the figure blinks red and breaks in two. A teleport or a respawn shows rings.
@@ -53,6 +60,10 @@ Download the zip from the [releases](https://github.com/JGtm/Retrace/releases). 
 
 There is nothing else to set. To remove the mod, delete those two files.
 
+To update, copy the two folders again and replace both files: they go together. From a version before 0.12, your route is
+converted the first time you play, and the old file is kept next to it as `Retrace.v2.trk`. If you moved `Retrace.asi` to
+`plugins`, replace it there, and do not leave a second one in `mods`.
+
 Your route is saved in `Retrace.trk`, next to `Retrace.asi`: in `mods` with this install. Delete that file to start again from
 nothing.
 
@@ -60,15 +71,21 @@ If something goes wrong, look for `[Retrace]` in `mods\ViceHook.log` and `[Retra
 
 ## Settings
 
-Optional. Copy `optional\ReglagesMods.ini` from the zip to the `mods` folder and edit it with a text editor. If you already
-have that file, add the lines to it instead. The mod reads it again within 2 seconds. The names are in French: the mod was
-first called Trajet.
+Optional. The width of the line can be changed in the game with Native Settings 0.2.2 or later: open its `NativeSettings.xml`
+with a text editor, and paste the content of `optional\NativeSettings-retrace.en.xml` from the zip inside a `<tab>` of type
+`custom`. If there is none, add `<tab type="custom" label="Mods">` and `</tab>` around it, just above `</native-settings>`.
+
+For all the settings, copy `optional\ReglagesMods.ini` from the zip to the folder of `Retrace.asi` and edit it with a text
+editor. If you already have that file, add the lines to it instead. The mod reads it again within 2 seconds. The names are in
+French: the mod was first called Trajet. If there is a `ReglagesMods.ini` in both `mods` and `plugins`, the map takes the one in
+`plugins` first, where Native Settings writes.
 
 | Setting | Default | What it does |
 |---|---|---|
 | `trajet_actif` | 1 | 0 stops recording |
 | `trajet_trace` | 1 | 0 never shows anything on the map |
 | `trajet_personnage_joue` | 0 | 0 shows both characters, 1 only the one you are playing |
+| `trajet_epaisseur` | 1 | Width of the line, from 0.5 (half) to 2 (double) |
 | `trajet_animation` | 0 | 1 starts the replay as soon as the route is shown |
 | `trajet_vitesse` | 0 | How many times faster than in the game. 0 fits the whole route in 45 seconds at most |
 | `trajet_tolerance_pied`, `trajet_tolerance_vehicule` | 1 and 2.5 | How far the line may be from your real path, in metres, on foot and in a vehicle |
@@ -78,6 +95,7 @@ first called Trajet.
 - There is one route for all your saves. If you load an older save, what you did since then stays on the map.
 - A taxi ride or a move made by a mission looks like a teleport.
 - A jump of less than 15 m on foot, or 50 m in a vehicle, is joined by a straight line.
+- What was recorded before Retrace 0.12.0 does not say which vehicle it was. It shows as a car, a motorcycle, a boat or a plane.
 - Points recorded before version 0.5.0 of the recorder do not say who was played. They are drawn in blue.
 - `trajet_carte = 1` puts pink dots on the map. It is an old experiment, off by default.
 
@@ -89,15 +107,15 @@ first called Trajet.
 | `carte/` | `plugins\RetraceMap.asi` (VISE) | Draws and replays the route on the map |
 | `commun/` | | Shared code: calls to the game, settings |
 | `verif/` | | Loads the recorder outside the game, to test it before installing |
-| `menu/` | | The optional settings file, in English and in French |
+| `menu/` | | The optional settings file and the line for Native Settings, in English and in French |
 
 - **A point when the path bends, not when time passes.** A straight road at 300 km/h takes a point every 250 m, a hairpin
-  takes many. In a simulated hour of play: 1,253 points, 14 KB, and never more than 2.5 m from the real path.
+  takes many. In a simulated hour of play: 1,253 points, 28 KB, and never more than 2.5 m from the real path.
 - **Breaks.** Fast travel, a loading screen, a character switch or a death cuts the line, so no straight line crosses the map.
 - **Crossings.** All the dark edges are drawn under all the lines, and the see-through part is drawn once at each place.
   Above 20,000 shapes in a frame the edge is left out, to keep the game smooth.
 - **Placed on the map.** Each point is drawn at its real altitude. The view of the map is read from the game's memory.
-- **File format.** Described at the top of `enregistreur/src/track.rs`: a 32-byte header, then 14 bytes per point.
+- **File format.** Described at the top of `enregistreur/src/track.rs`: a 32-byte header, then 23 bytes per point.
 
 ## Build
 

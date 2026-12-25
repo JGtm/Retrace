@@ -36,6 +36,13 @@ impl Reglages {
         changed
     }
 
+    /// These values, and those of `base` for the keys that are not here.
+    pub fn over(&self, base: &Self) -> Self {
+        let mut values = base.values.clone();
+        values.extend(self.values.clone());
+        Self { values, ..Self::default() }
+    }
+
     pub fn from_text(text: &str) -> Self {
         Self { values: parse(text), ..Self::default() }
     }
@@ -83,6 +90,13 @@ mod tests {
         assert_eq!(r.number("horloge_ralenti", 1.0, 1.0, 20.0), 2.5);
         assert!(r.bool("horloge_pause", false));
         assert!(r.bool("absent", true));
+    }
+
+    #[test]
+    fn the_values_of_one_file_go_over_those_of_another() {
+        let (base, top) = (Reglages::from_text("a = 1\nb = 1\n"), Reglages::from_text("b = 2\nc = 2\n"));
+        let r = top.over(&base);
+        assert_eq!(["a", "b", "c"].map(|k| r.number(k, 0.0, 0.0, 9.0)), [1.0, 2.0, 2.0]);
     }
 
     #[test]

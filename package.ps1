@@ -11,6 +11,7 @@ New-Item -ItemType Directory -Force "$dir\mods", "$dir\plugins", "$dir\optional"
 Copy-Item 'target\release\retrace.dll' "$dir\mods\Retrace.asi"
 Copy-Item 'target\release\RetraceMap.dll' "$dir\plugins\RetraceMap.asi"
 Copy-Item 'menu\ReglagesMods-retrace.en.ini' "$dir\optional\ReglagesMods.ini"
+Copy-Item 'menu\NativeSettings-retrace.en.xml', 'menu\NativeSettings-retrace.xml' "$dir\optional"
 Copy-Item 'README.md', 'LICENSE', 'LICENCES-TIERCES.md' $dir
 Compress-Archive -Path "$dir\*" -DestinationPath "release\$name.zip" -Force
 Get-FileHash "release\$name.zip" -Algorithm SHA256 | Select-Object Hash, Path | Format-List

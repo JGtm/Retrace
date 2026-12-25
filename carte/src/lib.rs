@@ -11,6 +11,7 @@
 //! - trajet_animation: 1 plays as soon as the track is shown;
 //! - trajet_vitesse: how many times faster than in the game, 0 to fit the
 //!   whole track in 45 seconds;
+//! - trajet_epaisseur: times the usual width of the line, 0.5 to 2;
 //! - trajet_personnage_joue: 1 shows only the way of the character being
 //!   played, 0 both, each in a colour.
 
@@ -25,6 +26,7 @@ pub mod jeu;
 pub mod lecteur;
 pub mod lecture;
 pub mod retenue;
+pub mod vehicules;
 pub mod voile;
 /// The file format, shared with the recorder. Not taken from the `retrace`
 /// crate: that one brings a DllMain of its own, for ViceHook.
@@ -64,6 +66,7 @@ const PLAYER_PED_ID: u64 = 0x6471F11FF69D8A77;
 const GET_ENTITY_COORDS: u64 = 0x6C660BB25792A0F9;
 const GET_PLAYER_CHARACTER_HASH: u64 = 0x6BB683FC651CCE47;
 const GET_CURRENT_LANGUAGE: u64 = 0x397CA033246E825A;
+const GET_VEHICLE_PED_IS_USING: u64 = 0xE5D157829F6B52FE; // [corroborated] as in the recorder
 /// Its answer when the game is in French (seen in game on 21/12/2026).
 const LANGUAGE_FRENCH: u32 = 0xAA17_6149;
 /// The player's position is read this often, in seconds.
@@ -438,8 +441,8 @@ fn native(id: u64, args: &[u64]) -> Option<[u64; 4]> {
     (unsafe { f(ctx, id, &mut call) } == OK).then_some(call.returns)
 }
 
-/// Where the player is, and who is played.
-fn player() -> Option<([f32; 3], Who)> {
+/// Where the player is, who is played, and whether they are in or on a vehicle.
+fn player() -> Option<([f32; 3], Who, bool)> {
     if native(GET_IS_LOADING_SCREEN_ACTIVE, &[])?[0] & 0xFF != 0 {
         return None;
     }
@@ -450,7 +453,8 @@ fn player() -> Option<([f32; 3], Who)> {
     let at = native(GET_ENTITY_COORDS, &[ped[0], ped[1], 1])?;
     let at = commun::vec3_from_cells([at[0], at[1]]);
     let who = native(GET_PLAYER_CHARACTER_HASH, &[0]).map_or(Who::Unknown, |r| Who::from_hash(r[0] as u32));
-    (at != [0.0; 3]).then_some((at, who))
+    let riding = native(GET_VEHICLE_PED_IS_USING, &[ped[0], ped[1], 0]).is_some_and(|v| v[..2] != [0, 0]);
+    (at != [0.0; 3]).then_some((at, who, riding))
 }
 
 /// Asks VISE for the game's letters, in play: the map may come any time.
@@ -494,8 +498,8 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
             return;
         }
         *since = 0.0;
-        if let Some((at, who)) = player() {
-            lock(&TAIL).push(at, START.elapsed().as_millis() as u64, who);
+        if let Some((at, who, riding)) = player() {
+            lock(&TAIL).push(at, START.elapsed().as_millis() as u64, who, riding);
             ask_atlas();
             find_recorder();
             if let Some(answer) = native(GET_CURRENT_LANGUAGE, &[]) {

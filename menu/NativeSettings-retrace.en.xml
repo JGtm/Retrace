@@ -1,0 +1,12 @@
+<!-- Paste this in NativeSettings.xml, inside a tab of type custom. -->
+<section label="Retrace">
+  <row label="Route width" help="Makes the line of your route on the map thinner or thicker. Applies at once, no restart needed. Retrace mod."
+       mode="restart" file="ReglagesMods.ini" key="trajet_epaisseur" kind="slider" default="1">
+    <choice value="0.5" label="0.5x" />
+    <choice value="0.75" label="0.75x" />
+    <choice value="1" label="Normal" />
+    <choice value="1.25" label="1.25x" />
+    <choice value="1.5" label="1.5x" />
+    <choice value="2" label="2x" />
+  </row>
+</section>

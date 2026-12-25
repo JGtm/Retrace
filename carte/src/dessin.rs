@@ -3,7 +3,8 @@
 use crate::barre::Atlas;
 use crate::cadrage::{Clip, NEAR, View};
 use crate::lecture::{Replay, Spot, Step, leaving};
-use crate::track::{Mode, Who};
+use crate::track::Who;
+use crate::vehicules::{self, Limb, Panel};
 use crate::voile::Veil;
 use std::f32::consts::PI;
 use std::ops::Range;
@@ -56,6 +57,8 @@ pub const EDGE: Colour = [0.125, 0.125, 0.173, 1.0];
 const DEATH: Colour = [1.0, 0.2, 0.15, 1.0];
 /// The size of the figure.
 const FIGURE: f32 = 1.25;
+/// The radius of what it stands on.
+const BASE: f32 = 7.0;
 /// Where the figure breaks in two, from its feet.
 const WAIST: f32 = 12.4;
 /// A killed figure blinks this many times, both colours counted, before it
@@ -64,7 +67,7 @@ const BLINKS: f32 = 6.0;
 const BREAKS_AT: f32 = 0.45;
 const BLACK: Colour = [0.0, 0.0, 0.0, 0.85];
 
-/// On a screen 1080 high, like all sizes here but STEP.
+/// On a screen 1080 high, like all sizes here but STEP. Times `Scene::thick`.
 const LINE: f32 = 3.6;
 /// On each side of the line.
 const EDGE_WIDTH: f32 = 1.1;
@@ -103,6 +106,8 @@ pub struct Scene<'a> {
     pub step: f32,
     /// The line has its edge: from one frame to the next, see EDGE_MAX.
     pub edged: bool,
+    /// Times the usual width of the line. Its edge and the figure keep their size.
+    pub thick: f32,
     pub canvas: &'a mut dyn Canvas,
 }
 
@@ -130,10 +135,7 @@ fn cut(a: [f32; 2], b: [f32; 2], screen: [f32; 2]) -> Option<([f32; 2], [f32; 2]
 /// A segment on the screen, in pixels.
 pub type Stroke = ([f32; 2], [f32; 2]);
 
-/// From, to, and how wide. The feet are at 0, the head at 28.
-type Limb = ([f32; 2], [f32; 2], f32);
-
-/// `step`: how far apart the feet are.
+/// The figure standing: its feet are at 0, its head at 28. `step`: how far apart the feet are.
 fn limbs(who: Who, step: f32) -> Vec<Limb> {
     if who == Who::Lucia {
         vec![
@@ -294,8 +296,9 @@ impl Scene<'_> {
         let dots = dots(strokes);
         let shapes = strokes.len() + dots.len();
         self.edged = (others + shapes) * 2 <= if self.edged { EDGE_MAX.0 } else { EDGE_MAX.1 };
-        let edge = self.edged.then_some((Some(EDGE), LINE + EDGE_WIDTH * 2.0));
-        for (colour, width) in edge.into_iter().chain([(None, LINE)]) {
+        let line = LINE * self.thick;
+        let edge = self.edged.then_some((Some(EDGE), line + EDGE_WIDTH * 2.0));
+        for (colour, width) in edge.into_iter().chain([(None, line)]) {
             let colour = |i: usize| colour.unwrap_or_else(|| bright(whos[i]));
             let mut dots = dots.iter().peekable();
             // Run by run: where the two characters crossed, the last one is on top.
@@ -329,7 +332,7 @@ impl Scene<'_> {
         };
         let here = here.and_then(|at| self.view.clip(at, self.screen).pixel());
         let line = self.split(spots, from, here);
-        let width = LINE * self.unit();
+        let width = LINE * self.thick * self.unit();
         let mut veil = Veil::new(self.screen, MARGIN, width);
         // From the last run back: on a road both characters took, the last one shows.
         for run in runs(line.whos_done()).into_iter().rev() {
@@ -341,13 +344,20 @@ impl Scene<'_> {
         // On top: a road taken again later stays bright until the last time.
         let drawn = line.done.len() + self.ink(&line.to_go, line.whos_to_go(), line.done.len());
         match step {
-            Step::Move { at, mode, .. } => {
+            Step::Move { at, .. } => {
                 if let Some(p) = self.view.clip(at, self.screen).pixel() {
-                    // The legs swing on foot; in a vehicle the figure stands on it.
-                    let swing = if mode.on_foot() { (t * 9.0).sin() as f32 } else { 0.0 };
-                    let who = spots[from].who;
+                    let (who, to) = (spots[from].who, spots[from + 1]);
                     if self.inside(p) {
-                        self.figure(p, 1.0, swing, mode, who, body(who));
+                        self.base(p, self.unit(), who, body(who));
+                        if let Some(kind) = vehicules::kind(to.mode, to.vehicle) {
+                            // The map can be turned: east is not always on the right.
+                            let beside = self.view.clip([at[0] + 1.0, at[1], at[2]], self.screen).pixel();
+                            let right = beside.is_none_or(|b| b[0] >= p[0]) == to.east;
+                            self.vehicle(p, kind, who, right, t as f32);
+                        } else {
+                            // The legs swing.
+                            self.person(p, self.unit(), (t * 9.0).sin() as f32, who, body(who), None);
+                        }
                     } else {
                         self.pointer(p, body(who));
                     }
@@ -386,7 +396,7 @@ impl Scene<'_> {
         if !from.hands_over(&to) {
             self.rings(p, open, bright(spot.who));
         }
-        self.base(p, (1.0 - open) * u, Mode::Foot, spot.who, body(spot.who));
+        self.base(p, (1.0 - open) * u, spot.who, body(spot.who));
         self.person(p, (1.0 - open) * u, 0.0, spot.who, body(spot.who), None);
     }
 
@@ -404,38 +414,103 @@ impl Scene<'_> {
             // Red first, then its own colour, and so on; red when it breaks.
             let red = ((part / BREAKS_AT * BLINKS) as u32).is_multiple_of(2);
             let colour = if red { DEATH } else { body(who) };
-            self.base(p, u, Mode::Foot, who, colour);
+            self.base(p, u, who, colour);
             return self.person(p, u, 0.0, who, colour, None);
         }
         let fall = (part - BREAKS_AT) / (1.0 - BREAKS_AT);
         self.rings(p, fall, DEATH);
         // The two halves fall, lie there, then shrink away.
         let size = ((1.0 - fall) / 0.25).min(1.0) * u;
-        self.base(p, size, Mode::Foot, who, DEATH);
+        self.base(p, size, who, DEATH);
         self.person(p, size, 0.0, who, DEATH, Some((fall / 0.6).min(1.0)));
     }
 
-    /// A small person standing at `p`, `size` from 0 to 1.
-    fn figure(&mut self, p: [f32; 2], size: f32, swing: f32, mode: Mode, who: Who, colour: Colour) {
-        let u = self.unit() * size;
-        self.base(p, u, mode, who, colour);
-        self.person(p, u, swing, who, colour, None);
+    /// The vehicle at `p`, in the colour of who drives it, and who drives it
+    /// where that shows. `right`: which side it goes on the screen. It moves
+    /// with `t`, the seconds of the replay: paused, it stands still.
+    fn vehicle(&mut self, p: [f32; 2], kind: vehicules::Kind, who: Who, right: bool, t: f32) {
+        let u = self.unit() * FIGURE;
+        let side = if right { u } else { -u };
+        let lift = vehicules::lift(kind, t);
+        let ground = move |[x, y]: [f32; 2]| [p[0] + x * side, p[1] - y * u];
+        let at = move |[x, y]: [f32; 2]| ground([x, y + lift]);
+        let (colour, d) = (body(who), vehicules::drawing(kind));
+        let short = (1.0 - vehicules::blade(t)) / 2.0;
+        let blades: Vec<Limb> = d
+            .blades
+            .iter()
+            .map(|&(a, b, width)| {
+                let part = |k: f32| [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k];
+                (part(short), part(1.0 - short), width)
+            })
+            .collect();
+        if d.inside {
+            self.rider(&d, at, u, who);
+        }
+        for (extra, c) in [(3.0, BLACK), (0.0, colour)] {
+            // The wheels first: the body hides their top.
+            for &(x, r) in d.wheels {
+                if d.open_wheels {
+                    self.canvas.ring(ground([x, r]), (r + extra / 2.0) * u, c, (1.8 + extra) * u);
+                } else if extra > 0.0 {
+                    self.canvas.disc(ground([x, r]), (r + extra / 2.0) * u, c);
+                }
+            }
+            self.panels(d.panels, at, extra, u, c);
+            self.limbs(d.body, at, extra, u, c);
+            self.limbs(&blades, at, extra, u, c);
+        }
+        self.panels(d.windows, at, 0.0, u, EDGE);
+        if !d.open_wheels {
+            for &(x, r) in d.wheels {
+                self.canvas.disc(ground([x, r]), r * u, EDGE);
+                self.canvas.disc(ground([x, r]), r * 0.5 * u, colour);
+            }
+        }
+        if !d.inside {
+            self.rider(&d, at, u, who);
+        }
+    }
+
+    fn rider(&mut self, d: &vehicules::Drawing, at: impl Fn([f32; 2]) -> [f32; 2], u: f32, who: Who) {
+        let Some([x, y]) = d.seat else { return };
+        let (limbs, head) = vehicules::rider(who);
+        let limbs = if d.inside { &limbs[..limbs.len() - vehicules::LEG] } else { limbs };
+        let sits = |[a, b]: [f32; 2]| at([x + a, y + b]);
+        for (extra, c) in [(3.0, BLACK), (0.0, body(who))] {
+            self.limbs(limbs, sits, extra, u, c);
+            self.canvas.disc(sits(head), (4.4 + extra / 2.0) * u, c);
+        }
+    }
+
+    /// Boxes with round corners, `extra` wider and higher.
+    fn panels(&mut self, panels: &[Panel], at: impl Fn([f32; 2]) -> [f32; 2], extra: f32, u: f32, colour: Colour) {
+        for &([left, bottom, right, top], round) in panels {
+            let (a, b, more) = (at([left, top]), at([right, bottom]), extra / 2.0 * u);
+            let place = [a[0].min(b[0]) - more, a[1] - more, (b[0] - a[0]).abs() + more * 2.0, b[1] - a[1] + more * 2.0];
+            self.canvas.rect(place, colour, round * u + more);
+        }
+    }
+
+    /// Strokes with round ends, each `extra` wider.
+    fn limbs(&mut self, limbs: &[Limb], at: impl Fn([f32; 2]) -> [f32; 2], extra: f32, u: f32, colour: Colour) {
+        for &(a, b, width) in limbs {
+            self.canvas.line(at(a), at(b), colour, (width + extra) * u);
+            for end in [a, b] {
+                self.canvas.disc(at(end), (width + extra) / 2.0 * u, colour);
+            }
+        }
     }
 
     /// What the figure stands on. The two parts of the line meet under it:
     /// nothing shows through.
-    fn base(&mut self, p: [f32; 2], u: f32, mode: Mode, who: Who, colour: Colour) {
+    fn base(&mut self, p: [f32; 2], u: f32, who: Who, colour: Colour) {
         let u = u * FIGURE;
         if u < 0.1 {
             return;
         }
-        // Up to the ring when there is one, so no sliver of line shows in between.
-        let base = if mode.on_foot() { 7.0 } else { 8.9 };
-        self.canvas.disc(p, (base + EDGE_WIDTH) * u, EDGE);
-        self.canvas.disc(p, base * u, if colour == DEATH { DEATH } else { bright(who) });
-        if !mode.on_foot() {
-            self.canvas.ring(p, 11.0 * u, colour, 2.5 * u); // on wheels, on water or in the air
-        }
+        self.canvas.disc(p, (BASE + EDGE_WIDTH) * u, EDGE);
+        self.canvas.disc(p, BASE * u, if colour == DEATH { DEATH } else { bright(who) });
     }
 
     /// Jason with wide shoulders, or Lucia, slimmer, her hair tied behind.
@@ -470,10 +545,7 @@ impl Scene<'_> {
             // A dark edge under the whole figure first, so it shows on any map.
             for (extra, c) in [(3.0, BLACK), (0.0, colour)] {
                 for &(a, b, width) in limbs.iter().filter(|l| half.is_none_or(|top| top == (l.0[1].max(l.1[1]) > WAIST))) {
-                    self.canvas.line(at(a), at(b), c, (width + extra) * u);
-                    for end in [a, b] {
-                        self.canvas.disc(at(end), (width + extra) / 2.0 * u, c);
-                    }
+                    self.limbs(&[(a, b, width)], at, extra, u, c);
                 }
                 if half != Some(false) {
                     self.canvas.disc(at([0.0, 28.0]), (5.0 + extra / 2.0) * u, c);
@@ -499,11 +571,13 @@ impl Scene<'_> {
 pub mod tests {
     use super::*;
     use crate::cadrage::tests::flat;
-    use crate::track::BREAK;
+    use crate::track::{BREAK, Mode};
 
     #[derive(Default)]
     pub struct Sheet {
         pub lines: Vec<([f32; 2], [f32; 2], Colour)>,
+        /// The width of each line.
+        pub widths: Vec<f32>,
         pub discs: Vec<([f32; 2], Colour)>,
         pub rings: Vec<([f32; 2], f32, Colour)>,
         pub texts: Vec<([f32; 2], String)>,
@@ -513,8 +587,9 @@ pub mod tests {
     }
 
     impl Canvas for Sheet {
-        fn line(&mut self, a: [f32; 2], b: [f32; 2], colour: Colour, _: f32) {
+        fn line(&mut self, a: [f32; 2], b: [f32; 2], colour: Colour, width: f32) {
             self.lines.push((a, b, colour));
+            self.widths.push(width);
         }
         fn disc(&mut self, centre: [f32; 2], _: f32, colour: Colour) {
             self.discs.push((centre, colour));
@@ -557,13 +632,13 @@ pub mod tests {
     const SCREEN: [f32; 2] = [1920.0, 1200.0];
 
     fn spot(x: f32, t: u64, flags: u8) -> Spot {
-        Spot { at: [x, 0.0, 0.0], t, mode: Mode::Foot, flags, who: Who::Unknown }
+        Spot { at: [x, 0.0, 0.0], t, mode: Mode::Foot, flags, who: Who::Unknown, vehicle: Default::default(), east: true }
     }
 
     /// One pixel per metre, (0, 0) in the middle of the screen.
     fn draw(f: impl FnOnce(&mut Scene)) -> Sheet {
         let mut sheet = Sheet::default();
-        f(&mut Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, canvas: &mut sheet });
+        f(&mut Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, thick: 1.0, canvas: &mut sheet });
         sheet
     }
 
@@ -573,6 +648,26 @@ pub mod tests {
         let sheet = draw(|scene| { scene.whole(&s); });
         assert_eq!(sheet.of(BLUE), [([960.0, 600.0], [1060.0, 600.0]), ([1260.0, 600.0], [1360.0, 600.0])]);
         assert_eq!(sheet.dots(BLUE), [960.0, 1060.0, 1260.0, 1360.0], "round at both ends");
+    }
+
+    #[test]
+    fn the_line_thickens_before_and_after_the_figure_and_nothing_else_does() {
+        let s = [spot(0.0, 0, BREAK), spot(100.0, 10_000, 0)];
+        let r = Replay::new(&s, Some(1.0));
+        let widths = |thick: f32| {
+            let mut sheet = Sheet::default();
+            Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, thick, canvas: &mut sheet }.replay(&s, &r, 5.0);
+            sheet.widths
+        };
+        // In this order: the way done, the edge of the rest, the rest, the figure.
+        let (thin, usual, thick) = (widths(0.5), widths(1.0), widths(2.0));
+        let u = SCREEN[1] / 1080.0;
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        for (got, times) in [(&thin, 0.5), (&usual, 1.0), (&thick, 2.0)] {
+            assert!(near(got[0], LINE * times * u) && near(got[2], LINE * times * u), "{got:?}");
+            assert!(near(got[1], (LINE * times + EDGE_WIDTH * 2.0) * u), "{got:?}");
+            assert!(got.len() > 3 && got[3..] == usual[3..]);
+        }
     }
 
     #[test]
@@ -590,14 +685,14 @@ pub mod tests {
         let s: Vec<Spot> = (0..200_000_u64)
             .map(|i| {
                 let a = i as f32 * 0.01;
-                Spot { at: [a.cos() * 230.0, a.sin() * 230.0, 0.0], t: i, mode: Mode::Car, flags: 0, who: Who::Unknown }
+                Spot { at: [a.cos() * 230.0, a.sin() * 230.0, 0.0], t: i, mode: Mode::Car, flags: 0, who: Who::Unknown, vehicle: Default::default(), east: true }
             })
             .collect();
         let mut step = STEP;
         let mut drawn = Vec::new();
         for _ in 0..12 {
             let mut sheet = Sheet::default();
-            drawn.push(Scene { view: flat(0.0), screen: SCREEN, step, edged: true, canvas: &mut sheet }.whole(&s));
+            drawn.push(Scene { view: flat(0.0), screen: SCREEN, step, edged: true, thick: 1.0, canvas: &mut sheet }.whole(&s));
             step = next_step(step, drawn[drawn.len() - 1]);
         }
         assert!(drawn[0] > 190_000 && drawn[11] <= 40_000, "{drawn:?}");
@@ -618,7 +713,7 @@ pub mod tests {
         view.m[3] = -0.01; // the camera's plane is 100 m to the right
         let mut sheet = Sheet::default();
         let s = [spot(0.0, 0, BREAK), spot(200.0, 1, 0), spot(300.0, 2, 0)];
-        Scene { view, screen: SCREEN, step: STEP, edged: true, canvas: &mut sheet }.whole(&s);
+        Scene { view, screen: SCREEN, step: STEP, edged: true, thick: 1.0, canvas: &mut sheet }.whole(&s);
         assert_eq!(sheet.of(BLUE).len(), 1);
         assert!(sheet.lines.iter().all(|l| l.0.iter().chain(&l.1).all(|v| v.is_finite() && v.abs() < 3000.0)));
     }
@@ -639,7 +734,7 @@ pub mod tests {
     #[test]
     fn the_way_done_is_under_the_edge_and_the_edge_under_the_line() {
         // Two roads that cross, the second half replayed.
-        let up = |y: f32, t: u64, flags: u8| Spot { at: [50.0, y, 0.0], t, mode: Mode::Car, flags, who: Who::Unknown };
+        let up = |y: f32, t: u64, flags: u8| Spot { at: [50.0, y, 0.0], t, mode: Mode::Car, flags, who: Who::Unknown, vehicle: Default::default(), east: true };
         let s = [spot(0.0, 0, BREAK), spot(100.0, 10_000, 0), up(-50.0, 10_000, BREAK), up(50.0, 20_000, 0)];
         let r = Replay::new(&s, Some(1.0));
         let sheet = draw(|scene| { scene.replay(&s, &r, 5.0); });
@@ -656,12 +751,12 @@ pub mod tests {
     fn both_parts_meet_at_the_figure_and_the_rest_keeps_its_shape() {
         // A winding road of small steps, seen from so far that points are skipped.
         let s: Vec<Spot> = (0..400_u64)
-            .map(|i| Spot { at: [i as f32 - 200.0, (i as f32 * 0.07).sin() * 30.0, 0.0], t: i * 1000, mode: Mode::Car, flags: 0, who: Who::Unknown })
+            .map(|i| Spot { at: [i as f32 - 200.0, (i as f32 * 0.07).sin() * 30.0, 0.0], t: i * 1000, mode: Mode::Car, flags: 0, who: Who::Unknown, vehicle: Default::default(), east: true })
             .collect();
         let r = Replay::new(&s, Some(1.0));
         for step in [STEP, STEP_MAX] {
             let mut sheet = Sheet::default();
-            let scene = Scene { view: flat(0.0), screen: SCREEN, step, edged: true, canvas: &mut sheet };
+            let scene = Scene { view: flat(0.0), screen: SCREEN, step, edged: true, thick: 1.0, canvas: &mut sheet };
             let whole = scene.strokes(&s).0;
             for i in 1..200 {
                 let Step::Move { from, at, .. } = r.at(&s, i as f64 * 1.93) else { panic!("not moving") };
@@ -684,7 +779,7 @@ pub mod tests {
         // One long straight road, wider than the screen.
         let s = [spot(-1500.0, 0, BREAK), spot(1500.0, 30_000, 0)];
         let mut sheet = Sheet::default();
-        let scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, canvas: &mut sheet };
+        let scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, thick: 1.0, canvas: &mut sheet };
         for (x, sizes) in [(-1400.0, (0, 1)), (0.0, (1, 1)), (1400.0, (1, 0))] {
             let here = scene.view.clip([x, 0.0, 0.0], SCREEN).pixel();
             let Split { done, to_go, .. } = scene.split(&s, 0, here);
@@ -696,7 +791,7 @@ pub mod tests {
     fn at_a_jump_the_line_is_cut_between_the_two_places() {
         let s = [spot(0.0, 0, BREAK), spot(100.0, 1, 0), spot(300.0, 2, BREAK), spot(400.0, 3, 0)];
         let mut sheet = Sheet::default();
-        let scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, canvas: &mut sheet };
+        let scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, thick: 1.0, canvas: &mut sheet };
         let Split { done, to_go, .. } = scene.split(&s, 1, None);
         assert_eq!((done.len(), to_go.len(), to_go[0].0), (1, 1, [1260.0, 600.0]));
     }
@@ -705,7 +800,7 @@ pub mod tests {
     fn only_a_sharp_turn_is_rounded() {
         let at = |x: f32, y: f32| Spot { at: [x, y, 0.0], ..spot(0.0, 0, 0) };
         let mut sheet = Sheet::default();
-        let scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, canvas: &mut sheet };
+        let scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, thick: 1.0, canvas: &mut sheet };
         let count = |points: [Spot; 3]| dots(&scene.strokes(&points).0).len();
         assert_eq!(count([at(0.0, 0.0), at(100.0, 0.0), at(200.0, 10.0)]), 2);
         assert_eq!(count([at(0.0, 0.0), at(100.0, 0.0), at(100.0, 100.0)]), 3);
@@ -715,10 +810,10 @@ pub mod tests {
     #[test]
     fn a_very_long_line_goes_without_its_edge_and_does_not_blink() {
         let zigzag = |n: u64| -> Vec<Spot> {
-            (0..n).map(|i| Spot { at: [(i % 2) as f32 * 50.0, 0.0, 0.0], t: i, mode: Mode::Car, flags: 0, who: Who::Unknown }).collect()
+            (0..n).map(|i| Spot { at: [(i % 2) as f32 * 50.0, 0.0, 0.0], t: i, mode: Mode::Car, flags: 0, who: Who::Unknown, vehicle: Default::default(), east: true }).collect()
         };
         let mut sheet = Sheet::default();
-        let mut scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, canvas: &mut sheet };
+        let mut scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, thick: 1.0, canvas: &mut sheet };
         // Two shapes per point here: a segment and the dot of the turn.
         let edges: Vec<bool> = [4_000, 4_900, 5_100, 4_900, 4_000, 3_700, 4_900]
             .into_iter()
@@ -828,9 +923,45 @@ pub mod tests {
 
     #[test]
     fn the_two_figures_have_their_own_shape() {
-        let figure = |who| draw(|scene| scene.figure([960.0, 600.0], 1.0, 0.0, Mode::Foot, who, DEATH)).of(DEATH);
+        let figure = |who| draw(|scene| scene.person([960.0, 600.0], scene.unit(), 0.0, who, DEATH, None)).of(DEATH);
         assert_ne!(figure(Who::Jason), figure(Who::Lucia));
         assert_eq!(figure(Who::Jason), figure(Who::Unknown));
+    }
+
+    #[test]
+    fn a_vehicle_faces_the_way_it_goes_and_shows_its_kind() {
+        // A bus going east then back west; the class comes with the point.
+        let bus = |x: f32, t: u64, flags: u8, east: bool| Spot {
+            mode: Mode::Car, vehicle: crate::track::Vehicle { class: Some(17), model: 0x684A_6B97_B6B0_AC27 }, east, ..spot(x, t, flags)
+        };
+        let s = [bus(0.0, 0, BREAK, true), bus(100.0, 10_000, 0, true), bus(0.0, 20_000, 0, false)];
+        let r = Replay::new(&s, Some(1.0));
+        let windows = |t: f64| {
+            let sheet = draw(|scene| { scene.replay(&s, &r, t); });
+            assert!(sheet.dots(body(Who::Unknown)).len() == 2, "two wheels, nobody on foot");
+            let mut xs: Vec<f32> = sheet.rects.iter().filter(|r| r.1 == EDGE).map(|r| r.0[0] + r.0[2] / 2.0 - 1010.0).collect();
+            xs.sort_by(f32::total_cmp);
+            xs
+        };
+        // Seen 50 m along the road, both ways: one is the mirror of the other.
+        let (there, back) = (windows(5.0), windows(15.0));
+        assert_eq!((there.len(), back.len()), (5, 5));
+        assert!(there.iter().zip(back.iter().rev()).all(|(a, b)| (a + b).abs() < 0.01), "{there:?} {back:?}");
+        assert!(there.iter().sum::<f32>().abs() > 1.0);
+    }
+
+    #[test]
+    fn a_vehicle_shakes_on_its_wheels_and_the_blades_turn() {
+        use vehicules::Kind;
+        let at = |kind, t: f32| draw(|scene| scene.vehicle([960.0, 600.0], kind, Who::Jason, true, t));
+        // The wheels stay on the ground while the body goes up.
+        let (still, up) = (at(Kind::Sedan, 0.0), at(Kind::Sedan, 0.2));
+        assert_eq!(still.discs.last(), up.discs.last());
+        assert!(still.rects.iter().zip(&up.rects).all(|(a, b)| a.0[1] > b.0[1] && a.0[0] == b.0[0]));
+        // The rotor is the widest stroke.
+        let rotor = |t| at(Kind::Helicopter, t).of(body(Who::Jason)).iter().map(|l| l.1[0] - l.0[0]).fold(0.0, f32::max);
+        assert!(rotor(0.0) > 40.0 && rotor(0.11) < rotor(0.0) / 2.0);
+        assert_eq!(rotor(0.3), rotor(0.3), "nothing moves by itself");
     }
 
     #[test]

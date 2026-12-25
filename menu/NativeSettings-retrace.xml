@@ -1,0 +1,12 @@
+<!-- A coller dans l'onglet Mods de NativeSettings.xml, entre deux sections. -->
+<section label="Retrace">
+  <row label="Épaisseur du trajet" help="Rend plus fin ou plus épais le trait de ton trajet sur la carte. Compte tout de suite, sans relancer le jeu. Mod Retrace."
+       mode="restart" file="ReglagesMods.ini" key="trajet_epaisseur" kind="slider" default="1">
+    <choice value="0.5" label="0,5x" />
+    <choice value="0.75" label="0,75x" />
+    <choice value="1" label="Normale" />
+    <choice value="1.25" label="1,25x" />
+    <choice value="1.5" label="1,5x" />
+    <choice value="2" label="2x" />
+  </row>
+</section>

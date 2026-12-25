@@ -6,7 +6,7 @@
 //! hairpin gives many, and no corner is cut. Distances count the altitude:
 //! a climb or a dive is followed like a bend.
 
-use crate::track::{BREAK, DEATH, Mode, Point, Who};
+use crate::track::{BREAK, DEATH, Mode, Point, Vehicle, Who};
 
 /// One reading of the player's position, altitude included: the map in 3D
 /// places a point by its altitude.
@@ -19,6 +19,7 @@ pub struct Sample {
     pub t: u64,
     pub mode: Mode,
     pub who: Who,
+    pub vehicle: Vehicle,
 }
 
 /// How far, in metres, the drawn line may be from where the player went.
@@ -64,7 +65,7 @@ pub struct Recorder {
     tolerance: Tolerance,
     /// The last point kept.
     anchor: Option<Sample>,
-    /// The readings since the anchor. All have the same mode.
+    /// The readings since the anchor. All have the same mode and vehicle.
     window: Vec<Sample>,
     /// The next reading starts a new stretch (see `cut`).
     cut: bool,
@@ -111,8 +112,8 @@ impl Recorder {
             self.emit(s, BREAK);
             return;
         }
-        if s.mode != last.mode {
-            // The stretch in the old mode ends where the player last was.
+        if (s.mode, s.vehicle) != (last.mode, last.vehicle) {
+            // The stretch in the old mode, or the old car, ends where the player last was.
             self.flush();
         }
         if moved < MIN_STEP {
@@ -170,7 +171,7 @@ impl Recorder {
     }
 
     fn emit(&mut self, s: Sample, flags: u8) {
-        self.out.push(Point { x: s.x, y: s.y, z: Some(s.z), t: s.t, mode: s.mode, flags, who: s.who });
+        self.out.push(Point { x: s.x, y: s.y, z: Some(s.z), t: s.t, mode: s.mode, flags, who: s.who, vehicle: s.vehicle });
         self.anchor = Some(s);
     }
 
@@ -232,7 +233,7 @@ mod tests {
 
     impl Drive {
         fn new(mode: Mode) -> Self {
-            let now = Sample { x: 100.0, y: -50.0, z: 0.0, t: 0, mode, who: Who::Lucia };
+            let now = Sample { x: 100.0, y: -50.0, z: 0.0, t: 0, mode, who: Who::Lucia, vehicle: Vehicle::default() };
             let mut d = Self { recorder: Recorder::default(), seen: Vec::new(), now, heading: 0.0 };
             d.read();
             d
@@ -265,7 +266,7 @@ mod tests {
     }
 
     fn as_sample(p: &Point) -> Sample {
-        Sample { x: p.x, y: p.y, z: p.z.unwrap_or(0.0), t: p.t, mode: p.mode, who: p.who }
+        Sample { x: p.x, y: p.y, z: p.z.unwrap_or(0.0), t: p.t, mode: p.mode, who: p.who, vehicle: p.vehicle }
     }
 
     /// The farthest a reading is from the line drawn through the points. A
@@ -515,6 +516,20 @@ mod tests {
         let modes: Vec<_> = points.iter().map(|p| p.mode).collect();
         assert_eq!(modes, [Mode::Foot, Mode::Foot, Mode::Car]);
         assert!(near(&points[1], door));
+    }
+
+    #[test]
+    fn another_car_ends_the_segment_and_each_way_has_its_own() {
+        let mut d = Drive::new(Mode::Car);
+        let cars = [Vehicle { class: Some(1), model: 11 }, Vehicle { class: Some(2), model: 22 }];
+        d.now.vehicle = cars[0];
+        d.go(4.0, 20.0, 0.0);
+        let left = d.now;
+        d.now.vehicle = cars[1];
+        d.go(4.0, 20.0, 0.0);
+        let points = d.points();
+        assert_eq!(points.iter().skip(1).map(|p| p.vehicle).collect::<Vec<_>>(), cars);
+        assert!(near(&points[1], left));
     }
 
     #[test]

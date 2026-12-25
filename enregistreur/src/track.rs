@@ -6,38 +6,42 @@
 //! the file, and this one still reads older files.
 //!
 //! Header, 32 bytes, little-endian:
-//!   0  magic "TRJT"      4  version (2)        6  header length (32)
-//!   8  point length (14) 10 position units per metre (8)
-//!   12 time unit in ms (100)                   14 fields (1; bit 0: altitude)
+//!   0  magic "TRJT"      4  version (3)        6  header length (32)
+//!   8  point length (23) 10 position units per metre (8)
+//!   12 time unit in ms (100)                   14 fields (3; bit 0: altitude, bit 1: vehicle)
 //!   16 altitude units per metre (4)            18 zeros
-//! Point, 14 bytes: x i32, y i32 (position units), time since the point
+//! Point, 23 bytes: x i32, y i32 (position units), time since the point
 //! before u16 (time units; 0 after a break; a wait of more than 109 minutes
 //! is stored as 109 minutes), mode u8, flags u8 (bit 0: break, bit 1: death,
 //! bits 2 and 3: who was played, 0 when it is not known), altitude i16
-//! (altitude units; -32768 when it is not known).
+//! (altitude units; -32768 when it is not known), class of the vehicle u8
+//! (the game's class plus one; 0 on foot, or when it is not known), model of
+//! the vehicle u64 (the game's key for it; 0 likewise).
 //!
-//! Version 1 had no altitude: 12 bytes per point, fields 0. The map in 3D
-//! places a point by its altitude, so a version 1 file is converted when it
-//! is first written to, its points marked "altitude not known", and a copy
-//! of it is kept beside it.
+//! Version 1 had no altitude: 12 bytes per point, fields 0. Version 2 had no
+//! vehicle: 14 bytes, fields 1. A file of an older version is converted when
+//! it is first written to, what it lacks marked "not known", and a copy of it
+//! is kept beside it.
 
 use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub const MAGIC: [u8; 4] = *b"TRJT";
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 pub const HEADER_LEN: usize = 32;
-pub const POINT_LEN: usize = 14;
+pub const POINT_LEN: usize = 23;
 pub const UNITS_PER_METRE: u16 = 8;
 pub const TIME_UNIT_MS: u16 = 100;
-/// Bit of `fields`: each point ends with its altitude.
+/// Bits of `fields`: each point has its altitude, and its vehicle.
 pub const FIELD_ALTITUDE: u16 = 1;
+pub const FIELD_VEHICLE: u16 = 2;
 /// A quarter of a metre, up to 8 km above or below the sea.
 pub const ALTITUDE_UNITS_PER_METRE: u16 = 4;
 const NO_ALTITUDE: i16 = i16::MIN;
-/// What version 1 wrote: no altitude.
+/// What version 1 wrote: no altitude. And version 2: no vehicle.
 const V1_POINT_LEN: usize = 12;
+const V2_POINT_LEN: usize = 14;
 
 /// The point is not linked to the one before: the first of a session, or
 /// after a teleport, a loading screen or a change of character.
@@ -108,6 +112,15 @@ impl Mode {
     }
 }
 
+/// What the player rides, as the game names it. The default is "on foot, or not known".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Vehicle {
+    /// The game's class: a sedan, a van...
+    pub class: Option<u8>,
+    /// The game's key for the model, 64 bits. 0: none.
+    pub model: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Point {
     pub x: f32,
@@ -121,6 +134,7 @@ pub struct Point {
     /// BREAK and DEATH.
     pub flags: u8,
     pub who: Who,
+    pub vehicle: Vehicle,
 }
 
 pub fn header() -> [u8; HEADER_LEN] {
@@ -132,7 +146,7 @@ pub fn header() -> [u8; HEADER_LEN] {
         (8, POINT_LEN as u16),
         (10, UNITS_PER_METRE),
         (12, TIME_UNIT_MS),
-        (14, FIELD_ALTITUDE),
+        (14, FIELD_ALTITUDE | FIELD_VEHICLE),
         (16, ALTITUDE_UNITS_PER_METRE),
     ] {
         h[at..at + 2].copy_from_slice(&value.to_le_bytes());
@@ -151,18 +165,27 @@ struct Layout {
 }
 
 impl Layout {
-    /// Each point ends with an altitude this reader can use.
+    /// Each point has an altitude this reader can use.
     fn has_altitude(&self) -> bool {
-        self.fields & FIELD_ALTITUDE != 0 && self.point_len >= POINT_LEN && self.altitude_units_per_metre > 0
+        self.fields & FIELD_ALTITUDE != 0 && self.point_len >= V2_POINT_LEN && self.altitude_units_per_metre > 0
     }
 
-    fn is_version_1(&self) -> bool {
-        self.version == 1
+    fn has_vehicle(&self) -> bool {
+        self.fields & FIELD_VEHICLE != 0 && self.point_len >= POINT_LEN
+    }
+
+    /// Written by this mod: by this version, or by an older one.
+    fn is_ours(&self) -> bool {
+        let point = match self.version {
+            1 => (V1_POINT_LEN, 0, self.altitude_units_per_metre),
+            2 => (V2_POINT_LEN, FIELD_ALTITUDE, ALTITUDE_UNITS_PER_METRE),
+            VERSION => (POINT_LEN, FIELD_ALTITUDE | FIELD_VEHICLE, ALTITUDE_UNITS_PER_METRE),
+            _ => return false,
+        };
+        (self.point_len, self.fields, self.altitude_units_per_metre) == point
             && self.header_len == HEADER_LEN
-            && self.point_len == V1_POINT_LEN
             && self.units_per_metre == UNITS_PER_METRE
             && self.time_unit_ms == TIME_UNIT_MS
-            && self.fields == 0
     }
 }
 
@@ -219,6 +242,8 @@ impl Encoder {
             _ => NO_ALTITUDE,
         };
         b[12..14].copy_from_slice(&altitude.to_le_bytes());
+        b[14] = p.vehicle.class.map_or(0, |class| class.saturating_add(1));
+        b[15..23].copy_from_slice(&p.vehicle.model.to_le_bytes());
         b
     }
 }
@@ -244,6 +269,12 @@ pub fn decode(bytes: &[u8]) -> Option<Vec<Point>> {
                 mode: Mode::from_u8(b[10]),
                 flags: b[11] & !WHO_MASK,
                 who: Who::from_flags(b[11]),
+                vehicle: if l.has_vehicle() {
+                    let model = std::array::from_fn(|i| b[15 + i]);
+                    Vehicle { class: b[14].checked_sub(1), model: u64::from_le_bytes(model) }
+                } else {
+                    Vehicle::default()
+                },
             }
         })
         .collect();
@@ -266,9 +297,12 @@ impl TrackFile {
         &self.path
     }
 
-    /// Adds encoded points at the end. Converts a version 1 file first, and
+    /// Adds encoded points at the end. Converts a file of an older version first, and
     /// refuses a file of another format rather than damage it.
     pub fn append(&mut self, points: &[u8]) -> io::Result<()> {
+        if !self.checked {
+            self.convert_older()?;
+        }
         let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&self.path)?;
         if !self.checked {
             let len = file.metadata()?.len();
@@ -278,22 +312,12 @@ impl TrackFile {
                 let mut head = [0; HEADER_LEN];
                 file.read_exact(&mut head).map_err(|_| other_format())?;
                 let l = layout(&head).ok_or_else(other_format)?;
-                let ours = l.version == VERSION
-                    && l.header_len == HEADER_LEN
-                    && l.point_len == POINT_LEN
-                    && l.units_per_metre == UNITS_PER_METRE
-                    && l.time_unit_ms == TIME_UNIT_MS
-                    && l.fields == FIELD_ALTITUDE
-                    && l.altitude_units_per_metre == ALTITUDE_UNITS_PER_METRE;
-                if l.is_version_1() {
-                    self.convert_version_1(&mut file)?;
-                } else if !ours {
+                if !l.is_ours() || l.version != VERSION {
                     return Err(other_format());
-                } else {
-                    // Drop a point the game did not finish writing.
-                    let whole = (len - HEADER_LEN as u64) / POINT_LEN as u64 * POINT_LEN as u64;
-                    file.set_len(HEADER_LEN as u64 + whole)?;
                 }
+                // Drop a point the game did not finish writing.
+                let whole = (len - HEADER_LEN as u64) / POINT_LEN as u64 * POINT_LEN as u64;
+                file.set_len(HEADER_LEN as u64 + whole)?;
             }
             self.checked = true;
         }
@@ -307,31 +331,66 @@ impl TrackFile {
 }
 
 impl TrackFile {
-    /// Where the copy of a version 1 file is kept: `Retrace.v1.trk` beside `Retrace.trk`.
-    pub fn version_1_copy(&self) -> PathBuf {
-        self.path.with_extension("v1.trk")
-    }
-
-    /// Rewrites a version 1 file in this format, each point with "altitude
-    /// not known". The file is copied first: a rewrite cut short loses nothing.
-    fn convert_version_1(&self, file: &mut std::fs::File) -> io::Result<()> {
-        let mut old = Vec::new();
-        file.seek(SeekFrom::Start(0))?;
-        file.read_to_end(&mut old)?;
-        let copy = self.version_1_copy();
-        if !copy.exists() {
-            std::fs::write(&copy, &old)?;
+    /// Rewrites a file of an older version in this format, what it lacks marked
+    /// "not known". The new file is written beside it, then takes its place at
+    /// once: a rewrite cut short leaves the older file as it was.
+    fn convert_older(&self) -> io::Result<()> {
+        let mut head = [0; HEADER_LEN];
+        match std::fs::File::open(&self.path) {
+            Ok(mut file) => {
+                if file.read_exact(&mut head).is_err() {
+                    return Ok(()); // Empty, or not ours: `append` says which.
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
         }
+        let Some(l) = layout(&head).filter(|l| l.is_ours() && l.version < VERSION) else {
+            return Ok(());
+        };
+        let old = std::fs::read(&self.path)?;
+        self.keep_copy(l.version, &old)?;
         let mut new = header().to_vec();
         // An unfinished last point is left out by chunks_exact.
-        for point in old[HEADER_LEN..].chunks_exact(V1_POINT_LEN) {
+        for point in old[HEADER_LEN..].chunks_exact(l.point_len) {
             new.extend_from_slice(point);
-            new.extend_from_slice(&NO_ALTITUDE.to_le_bytes());
+            if !l.has_altitude() {
+                new.extend_from_slice(&NO_ALTITUDE.to_le_bytes());
+            }
+            new.extend_from_slice(&[0; POINT_LEN - V2_POINT_LEN]);
         }
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(&new)?;
-        file.set_len(new.len() as u64)
+        let beside = self.path.with_extension("new.trk");
+        write_through(&beside, &new)?;
+        std::fs::rename(&beside, &self.path)
     }
+
+    /// Keeps an older file as `Retrace.v2.trk` beside `Retrace.trk`, or under
+    /// the next free name: the copy of another track is never written over.
+    fn keep_copy(&self, version: u16, old: &[u8]) -> io::Result<()> {
+        for n in 1_u32.. {
+            let copy = self.copy_of(version, n);
+            match std::fs::read(&copy) {
+                Ok(there) if there == old => return Ok(()),
+                // Another track, unless it is this one cut short.
+                Ok(there) if !old.starts_with(&there) => {}
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => return write_through(&copy, old),
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_of(&self, version: u16, n: u32) -> PathBuf {
+        let more = if n > 1 { format!("-{n}") } else { String::new() };
+        self.path.with_extension(format!("v{version}{more}.trk"))
+    }
+}
+
+/// Writes a whole file, down to the disk.
+fn write_through(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 fn other_format() -> io::Error {
@@ -342,19 +401,23 @@ fn other_format() -> io::Error {
 mod tests {
     use super::*;
 
+    const SANCHEZ: Vehicle = Vehicle { class: Some(8), model: 0x10D3_23D5_55AC_74DB };
+
     fn point(x: f32, y: f32, t: u64, flags: u8) -> Point {
-        Point { x, y, z: Some(12.25), t, mode: Mode::Car, flags, who: Who::Unknown }
+        Point { x, y, z: Some(12.25), t, mode: Mode::Car, flags, who: Who::Unknown, vehicle: SANCHEZ }
     }
 
-    /// A file as version 1 wrote it: 12 bytes per point, no altitude.
-    fn version_1_file(points: &[Point]) -> Vec<u8> {
+    /// A file as an older version wrote it: 12 bytes per point without
+    /// altitude (1), or 14 without vehicle (2).
+    fn older_file(version: u16, points: &[Point]) -> Vec<u8> {
+        let (len, fields, altitude) = if version == 1 { (12_u16, 0_u16, 0_u16) } else { (14, 1, 4) };
         let mut bytes = header().to_vec();
-        bytes[4..6].copy_from_slice(&1_u16.to_le_bytes());
-        bytes[8..10].copy_from_slice(&12_u16.to_le_bytes());
-        bytes[14..18].copy_from_slice(&[0; 4]);
+        for (at, value) in [(4, version), (8, len), (14, fields), (16, altitude)] {
+            bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        }
         let mut enc = Encoder::default();
         for p in points {
-            bytes.extend_from_slice(&enc.encode(p)[..12]);
+            bytes.extend_from_slice(&enc.encode(p)[..usize::from(len)]);
         }
         bytes
     }
@@ -378,7 +441,7 @@ mod tests {
         let read = decode(&file_of(&written)).unwrap();
         assert_eq!(read.len(), 3);
         for (w, r) in written.iter().zip(&read) {
-            assert_eq!((w.x, w.y, w.z, w.mode, w.flags), (r.x, r.y, r.z, r.mode, r.flags));
+            assert_eq!((w.x, w.y, w.z, w.mode, w.flags, w.vehicle), (r.x, r.y, r.z, r.mode, r.flags, r.vehicle));
         }
         // Times count from the first point, in tenths of a second.
         assert_eq!(read.iter().map(|p| p.t).collect::<Vec<_>>(), [0, 1_200, 4_900]);
@@ -432,24 +495,35 @@ mod tests {
     }
 
     #[test]
-    fn a_version_1_file_is_read_without_altitude() {
-        let read = decode(&version_1_file(&[point(10.0, 20.0, 0, BREAK), point(30.0, 40.0, 1_000, 0)])).unwrap();
-        assert_eq!((read[1].x, read[1].y, read[1].z, read[1].t), (30.0, 40.0, None, 1_000));
+    fn a_vehicle_without_a_class_and_the_first_class_are_not_mixed_up() {
+        let vehicles = [Vehicle { class: Some(0), model: u64::MAX }, Vehicle { class: None, model: 7 }, Vehicle::default()];
+        let written = vehicles.map(|vehicle| Point { vehicle, ..point(0.0, 0.0, 0, 0) });
+        let read: Vec<Vehicle> = decode(&file_of(&written)).unwrap().iter().map(|p| p.vehicle).collect();
+        assert_eq!(read, vehicles);
+    }
+
+    #[test]
+    fn an_older_file_is_read_without_what_it_lacks() {
+        for (version, z) in [(1, None), (2, Some(12.25))] {
+            let read = decode(&older_file(version, &[point(10.0, 20.0, 0, BREAK), point(30.0, 40.0, 1_000, 0)])).unwrap();
+            assert_eq!((read[1].x, read[1].y, read[1].z, read[1].t), (30.0, 40.0, z, 1_000));
+            assert_eq!((read[1].mode, read[1].vehicle), (Mode::Car, Vehicle::default()));
+        }
     }
 
     #[test]
     fn a_longer_point_of_a_later_version_is_still_read() {
         // What a later version could write: 2 more bytes per point, another bit of `fields`.
         let mut bytes = header().to_vec();
-        bytes[8..10].copy_from_slice(&16_u16.to_le_bytes());
-        bytes[14..16].copy_from_slice(&3_u16.to_le_bytes());
+        bytes[8..10].copy_from_slice(&25_u16.to_le_bytes());
+        bytes[14..16].copy_from_slice(&7_u16.to_le_bytes());
         let mut enc = Encoder::default();
         for p in [point(10.0, 20.0, 0, BREAK), point(30.0, 40.0, 1_000, 0)] {
             bytes.extend_from_slice(&enc.encode(&p));
             bytes.extend_from_slice(&123_i16.to_le_bytes());
         }
         let read = decode(&bytes).unwrap();
-        assert_eq!((read[1].x, read[1].y, read[1].z, read[1].t), (30.0, 40.0, Some(12.25), 1_000));
+        assert_eq!((read[1].x, read[1].y, read[1].z, read[1].t, read[1].vehicle), (30.0, 40.0, Some(12.25), 1_000, SANCHEZ));
     }
 
     #[test]
@@ -487,25 +561,77 @@ mod tests {
     }
 
     #[test]
-    fn a_version_1_file_is_converted_once_and_its_copy_kept() {
-        let dir = std::env::temp_dir().join(format!("retrace-test-v1-{}", std::process::id()));
+    fn an_older_file_is_converted_once_and_its_copy_kept() {
+        for (version, z) in [(1, None), (2, Some(12.25))] {
+            converted_once(version, z);
+        }
+    }
+
+    fn converted_once(version: u16, z: Option<f32>) {
+        let dir = std::env::temp_dir().join(format!("retrace-test-v{version}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Retrace.trk");
-        let mut old = version_1_file(&[point(1.0, 1.0, 0, BREAK), point(2.0, 1.0, 500, 0)]);
+        let mut old = older_file(version, &[point(1.0, 1.0, 0, BREAK), point(2.0, 1.0, 500, 0)]);
         old.extend_from_slice(&[9; 5]); // a point the game did not finish writing
         std::fs::write(&path, &old).unwrap();
 
         let mut file = TrackFile::new(path.clone());
         file.append(&Encoder::default().encode(&point(50.0, 1.0, 0, BREAK))).unwrap();
         let read = decode(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(read.iter().map(|p| (p.x, p.z)).collect::<Vec<_>>(), [(1.0, None), (2.0, None), (50.0, Some(12.25))]);
+        assert_eq!(read.iter().map(|p| (p.x, p.z)).collect::<Vec<_>>(), [(1.0, z), (2.0, z), (50.0, Some(12.25))]);
+        assert_eq!(read.iter().map(|p| p.vehicle).collect::<Vec<_>>(), [Vehicle::default(), Vehicle::default(), SANCHEZ]);
         assert_eq!(read[1].t, 500);
-        assert_eq!(std::fs::read(file.version_1_copy()).unwrap(), old);
+        assert_eq!(std::fs::read(file.copy_of(version, 1)).unwrap(), old);
 
         // The next session finds a file of this version: nothing is converted again.
         TrackFile::new(path.clone()).append(&Encoder::default().encode(&point(60.0, 1.0, 0, BREAK))).unwrap();
         assert_eq!(decode(&std::fs::read(&path).unwrap()).unwrap().len(), 4);
-        assert_eq!(std::fs::read(file.version_1_copy()).unwrap(), old);
+        assert_eq!(std::fs::read(file.copy_of(version, 1)).unwrap(), old);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder with a version 2 file of two points in it.
+    fn older_track(name: &str) -> (PathBuf, PathBuf, Vec<u8>) {
+        let dir = std::env::temp_dir().join(format!("retrace-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Retrace.trk");
+        let old = older_file(2, &[point(1.0, 1.0, 0, BREAK), point(2.0, 1.0, 500, 0)]);
+        std::fs::write(&path, &old).unwrap();
+        (dir, path, old)
+    }
+
+    #[test]
+    fn a_conversion_that_fails_leaves_the_older_file_as_it_was() {
+        let (dir, path, old) = older_track("coupe");
+        // The new file cannot be written: a folder has its name.
+        let beside = path.with_extension("new.trk");
+        std::fs::create_dir(&beside).unwrap();
+        let mut file = TrackFile::new(path.clone());
+        let more = Encoder::default().encode(&point(50.0, 1.0, 0, BREAK));
+        assert!(file.append(&more).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        // Then it can, over what a crash left half written: nothing is missing.
+        std::fs::remove_dir(&beside).unwrap();
+        std::fs::write(&beside, &header()[..20]).unwrap();
+        file.append(&more).unwrap();
+        let read = decode(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(read.iter().map(|p| p.x).collect::<Vec<_>>(), [1.0, 2.0, 50.0]);
+        assert!(!beside.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_copy_of_another_track_is_never_written_over() {
+        let (dir, path, old) = older_track("copies");
+        let first = dir.join("Retrace.v2.trk");
+        let another = older_file(2, &[point(700.0, 1.0, 0, BREAK)]);
+        std::fs::write(&first, &another).unwrap();
+        // A copy cut short is done again.
+        std::fs::write(dir.join("Retrace.v2-2.trk"), &old[..40]).unwrap();
+        TrackFile::new(path.clone()).append(&Encoder::default().encode(&point(50.0, 1.0, 0, BREAK))).unwrap();
+        assert_eq!(std::fs::read(&first).unwrap(), another);
+        assert_eq!(std::fs::read(dir.join("Retrace.v2-2.trk")).unwrap(), old);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

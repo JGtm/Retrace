@@ -47,7 +47,7 @@ mod tests {
     use crate::track::Mode;
 
     fn point(x: f32, y: f32, flags: u8) -> Point {
-        Point { x, y, z: None, t: 0, mode: Mode::Car, flags, who: Default::default() }
+        Point { x, y, z: None, t: 0, mode: Mode::Car, flags, who: Default::default(), vehicle: Default::default() }
     }
 
     #[test]
