@@ -18,6 +18,7 @@ Zelda, for Jason and Lucia.
 - **Replays it** in the order you played it, with a small figure walking the line, or in the vehicle you were in: a sedan,
   an SUV, a pickup, a bus, a motorcycle, a motocross, a boat, a helicopter... There are 22 of them.
 - **Tells Jason from Lucia.** Jason is blue, Lucia is peach, and each has their own figure.
+- **Shows all of it, or only what is recent.** A setting keeps the last hours of play, or the current session. Nothing is erased.
 
 ![The figures and the effects: Lucia on foot, Jason on a motorcycle, the part already replayed, a character switch, a death, a respawn](docs/effects.png)
 
