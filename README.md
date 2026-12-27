@@ -29,18 +29,19 @@ Zelda, for Jason and Lucia.
 
 ## How to use it
 
-Open the map. The hint at the bottom of the screen shows the button.
+Open the map. The hint above the game's own, at the bottom right, shows the button.
 
 | Button | What it does |
 |---|---|
-| Y on a controller (Triangle), or T on the keyboard | Shows the whole route, then plays or pauses it. Once the replay is over, hides it |
+| Hold Y on a controller (Triangle), or T on the keyboard | Shows the whole route. Hold it again to play it, and once the replay is over, to hide it |
+| Press it during the replay | Pauses. Hold it to go on |
 | Hold it during the replay | Faster, by small steps then bigger ones. The speed shows on screen: let go at the one you want, it stays |
-| Hold it the rest of the time | Hides the route |
 | Hold X on a controller (Square), or G on the keyboard, during the replay | Slower, down to the speed of the game |
 
-A circle around a button means that it is to be held. It fills up to the next step.
+A circle around a button means that it is to be held. It fills up to the next step. Closing the map hides the route at any time.
 
-On a controller, X is kept from the game only while the replay runs. When it is paused or over, X places a marker as usual.
+On a controller, a short press of Y still goes to the game, which uses it on some missions to take your partner along. The game
+gets it when you let go. During the replay, Y and X are for the replay only. When it is paused or over, X places a marker as usual.
 
 The words on the map are in French when the game is in French, and in English in any other language.
 
@@ -64,16 +65,17 @@ To update, copy the two folders again and replace both files: they go together. 
 converted the first time you play, and the old file is kept next to it as `Retrace.v2.trk`. If you moved `Retrace.asi` to
 `plugins`, replace it there, and do not leave a second one in `mods`.
 
-Your route is saved in `Retrace.trk`, next to `Retrace.asi`: in `mods` with this install. Delete that file to start again from
-nothing.
+Your route is saved in `Retrace.trk`, next to `Retrace.asi`: in `mods` with this install. With the game closed, delete that
+file to start again from nothing. To see only what you did lately and keep the rest, use `trajet_periode` below.
 
 If something goes wrong, look for `[Retrace]` in `mods\ViceHook.log` and `[RetraceMap]` in `vise.log`. The logs are in French.
 
 ## Settings
 
-Optional. The width of the line can be changed in the game with Native Settings 0.2.2 or later: open its `NativeSettings.xml`
-with a text editor, and paste the content of `optional\NativeSettings-retrace.en.xml` from the zip inside a `<tab>` of type
-`custom`. If there is none, add `<tab type="custom" label="Mods">` and `</tab>` around it, just above `</native-settings>`.
+Optional. The width of the line and the part of the route shown can be changed in the game with Native Settings 0.2.2 or
+later: open its `NativeSettings.xml` with a text editor, and paste the content of `optional\NativeSettings-retrace.en.xml`
+from the zip inside a `<tab>` of type `custom`. If there is none, add `<tab type="custom" label="Mods">` and `</tab>` around
+it, just above `</native-settings>`.
 
 For all the settings, copy `optional\ReglagesMods.ini` from the zip to the folder of `Retrace.asi` and edit it with a text
 editor. If you already have that file, add the lines to it instead. The mod reads it again within 2 seconds. The names are in
@@ -86,6 +88,7 @@ French: the mod was first called Trajet. If there is a `ReglagesMods.ini` in bot
 | `trajet_trace` | 1 | 0 never shows anything on the map |
 | `trajet_personnage_joue` | 0 | 0 shows both characters, 1 only the one you are playing |
 | `trajet_epaisseur` | 1 | Width of the line, from 0.5 (half) to 2 (double) |
+| `trajet_periode` | `tout` | Part of the route shown and replayed: `tout` (everything), `session` (since the game was started), or a number: the last hours of play |
 | `trajet_animation` | 0 | 1 starts the replay as soon as the route is shown |
 | `trajet_vitesse` | 0 | How many times faster than in the game. 0 fits the whole route in 45 seconds at most |
 | `trajet_tolerance_pied`, `trajet_tolerance_vehicule` | 1 and 2.5 | How far the line may be from your real path, in metres, on foot and in a vehicle |

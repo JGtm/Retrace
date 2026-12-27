@@ -1,10 +1,12 @@
 //! RetraceMap: shows the track recorded by Retrace on the pause menu's map,
 //! and replays it, on demand. A VISE extension (plugins\RetraceMap.asi).
 //!
-//! On the map, with Y (or the T key): show the track, then play or pause;
-//! after the end, hide it. Held during the replay: the speed goes up step by
-//! step, and stays when let go. Held while it stands still: hide it.
-//! X (or the G key) held, during the replay only: the speed goes down.
+//! On the map, with Y (or the T key) held: show the track, then play it; after
+//! the end, hide it. During the replay a short press pauses; held, the speed
+//! goes up step by step, and stays when let go. X (or the G key) held, during
+//! the replay only: the speed goes down.
+//! The rest of the time a short press of Y is the game's, which takes one's
+//! partner along with it on some missions.
 //!
 //! Settings in ReglagesMods.ini, also in the game's Settings, Mods tab:
 //! - trajet_trace: 0 turns all this off;
@@ -12,6 +14,8 @@
 //! - trajet_vitesse: how many times faster than in the game, 0 to fit the
 //!   whole track in 45 seconds;
 //! - trajet_epaisseur: times the usual width of the line, 0.5 to 2;
+//! - trajet_periode: the part of the track shown: `tout`, `session` (since the
+//!   game was started) or a number of hours of play, up to now;
 //! - trajet_personnage_joue: 1 shows only the way of the character being
 //!   played, 0 both, each in a colour.
 
@@ -313,9 +317,11 @@ fn buttons(now: f64) -> Input {
     let two = pad.is_none() || retenue::ready();
     Input {
         main: ours && (key_t || on(PAD_Y)),
+        pad: on(PAD_Y) && retenue::ready(),
         second: ours && (key_g || (two && on(PAD_X))),
         two,
         shown: if pad.is_some() { Shown::Pad } else { Shown::Keys },
+        away: !ours,
     }
 }
 
@@ -398,11 +404,16 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const DrawApi) {
         let now = START.elapsed().as_secs_f64();
         let line = display.frame(&Own, now, [api.width, api.height], &mut overlay, &|| buttons(now), |f| f(&lock(&TAIL)));
         let place = display.game();
-        if let Some(base) = place.filter(|_| display.track_shown()) {
+        // A pad only the game can read keeps its buttons: here they would do nothing.
+        let ours = display.map_open() && lock(&PAD).0.is_some();
+        if let Some(base) = place.filter(|_| ours) {
             retenue::prepare(&Own, base);
         }
-        // A pad only the game can read keeps its X: here it would do nothing.
-        retenue::keep(display.keeps_second() && lock(&PAD).0.is_some());
+        retenue::keep(display.keeps().map(|kept| kept && ours));
+        if display.for_the_game() && ours {
+            retenue::tap();
+            log(LOG_INFO, "appui court sur Y : rendu au jeu");
+        }
         display.took(before.elapsed().as_secs_f64());
         drop(display);
         if let Some(base) = place
@@ -411,15 +422,15 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const DrawApi) {
             log(LOG_INFO, &format!("jeu trouve en {base:#x}"));
         }
         match retenue::news() {
-            Some(Ok(())) => log(LOG_INFO, "touche X : reservee a la lecture quand elle tourne"),
-            Some(Err(why)) => log(LOG_INFO, &format!("touche X : laissee au jeu ({why:?}), Y seul")),
+            Some(Ok(())) => log(LOG_INFO, "touches : X reserve a la lecture quand elle tourne, Y maintenu reserve au trajet"),
+            Some(Err(why)) => log(LOG_INFO, &format!("touches : laissees au jeu ({why:?}), Y seul")),
             None => {}
         }
         if let Some(line) = line {
             log(LOG_INFO, &line);
             if line.starts_with("carte fermee") {
                 let (read, lifted) = retenue::counts();
-                log(LOG_INFO, &format!("manette lue {read} fois par le jeu, dont {lifted} avec X cache"));
+                log(LOG_INFO, &format!("manette lue {read} fois par le jeu, dont {lifted} avec X ou Y cache"));
             }
         }
     });
@@ -535,6 +546,8 @@ pub unsafe extern "C" fn vise_plugin_init(host: *const HostHeader, info: *mut Pl
     HOST.store(host as usize, Ordering::Release);
     STOPPED.store(false, Ordering::Relaxed);
     LazyLock::force(&START);
+    // Now, before the recorder writes: this is where the session starts.
+    LazyLock::force(&DISPLAY);
     let (mut tick, mut hud) = (Handle::default(), Handle::default());
     let user = std::ptr::null_mut();
     // SAFETY: The callbacks live as long as the module; VISE writes the handles during the calls.

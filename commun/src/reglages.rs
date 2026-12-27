@@ -56,6 +56,11 @@ impl Reglages {
         }
     }
 
+    /// The text of a value, as written. None when it is not there.
+    pub fn text(&self, key: &str) -> Option<&str> {
+        self.values.get(key).map(String::as_str)
+    }
+
     /// A number within min..=max, with a dot or a comma. Anything else gives the default.
     pub fn number(&self, key: &str, default: f32, min: f32, max: f32) -> f32 {
         self.values

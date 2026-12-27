@@ -1,29 +1,34 @@
-//! Keeps the pad's X from the game while the replay runs: there it slows the
-//! replay down, on the game's own map it places a marker.
+//! Keeps two of the pad's buttons from the game. X while the replay runs: there
+//! it slows the replay down, on the game's own map it places a marker. Y while
+//! the map is open: held it is ours, and only once it is up is it known to have
+//! been a short press. The game is then given one, see `tap`.
 //!
 //! The game reads the pad through GameInput. The one function that gives the
-//! state of a pad is replaced by `state`, which calls it, then lifts X. Our
-//! own reading goes through XInput and still sees it. Method from Kerosene
+//! state of a pad is replaced by `state`, which calls it, then lifts them. Our
+//! own reading goes through XInput and still sees them. Method from Kerosene
 //! (src/pads.cpp) by way of More Saved Outfits, both MIT, rewritten here.
 //!
-//! Nothing is touched before the track is first shown. What is not as expected
-//! leaves the game alone: X then does nothing here.
+//! Nothing is touched before the map is first open. What is not as expected
+//! leaves the game alone: X then does nothing here, and the game sees every Y.
 
 use crate::cadrage::Memory;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-/// GameInput's bit for X.
+/// GameInput's bits for the two buttons.
 const X: u32 = 0x10;
+const Y: u32 = 0x20;
 /// The part of a reading asked for: the pad.
 const KIND_PAD: u32 = 0x4_0000;
 // Places in GameInput's tables of functions (GameInput.h, version 0).
 const RELEASE: usize = 2;
 const CURRENT_READING: usize = 4;
 const PAD_STATE: usize = 22;
-/// How long X stays kept after the last frame that asked for it, in
-/// milliseconds: if drawing stops, the game has its button back.
+/// How long they stay kept after the last frame that asked for it, in
+/// milliseconds: if drawing stops, the game has its buttons back.
 const KEPT: u64 = 250;
+/// How long the press given to the game lasts: a few of its frames.
+const TAP: u64 = 100;
 /// Without a pad there is nothing to replace yet: a new try this often.
 const TRY_EVERY: u64 = 2_000;
 
@@ -54,18 +59,20 @@ struct Region {
     kind: u32,
 }
 
-/// Until when X is kept from the game, on Windows' clock.
-static UNTIL: AtomicU64 = AtomicU64::new(0);
-/// X was lifted and is still down: that press is never the game's, even once
+/// Until when X, then Y, is kept from the game, on Windows' clock.
+static UNTIL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// It was lifted and is still down: that press is never the game's, even once
 /// the replay or the map is over.
-static DOWN: AtomicBool = AtomicBool::new(false);
+static DOWN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+/// Until when the game is told that Y is down.
+static PRESSED: AtomicU64 = AtomicU64::new(0);
 /// GameInput's own function, called by `state`.
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 /// Where it was in GameInput's table. 0: nothing is replaced.
 static PLACE: AtomicUsize = AtomicUsize::new(0);
 /// The object from which the game's readings come.
 static INPUT: AtomicUsize = AtomicUsize::new(0);
-/// How many times the game read a pad, and how many times without its X.
+/// How many times the game read a pad, and how many times without a button that was down.
 static READ: AtomicU32 = AtomicU32::new(0);
 static LIFTED: AtomicU32 = AtomicU32::new(0);
 
@@ -75,7 +82,7 @@ static NEXT_TRY: AtomicU64 = AtomicU64::new(0);
 static ANSWER: AtomicU8 = AtomicU8::new(0);
 static SAID: AtomicU8 = AtomicU8::new(0);
 
-/// Why X is not kept.
+/// Why they are not kept.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Refused {
     /// The game does not have GameInput where it is looked for.
@@ -101,11 +108,18 @@ unsafe extern "system" fn state(reading: *mut c_void, out: *mut u32) -> u8 {
         READ.fetch_add(1, Ordering::Relaxed);
         // SAFETY: GameInput just wrote the state there; the buttons come first.
         let buttons = unsafe { &mut *out };
-        let lift = *buttons & X != 0 && (DOWN.load(Ordering::Relaxed) || tick() < UNTIL.load(Ordering::Relaxed));
-        DOWN.store(lift, Ordering::Relaxed);
-        if lift {
-            *buttons &= !X;
-            LIFTED.fetch_add(1, Ordering::Relaxed);
+        let (now, before) = (tick(), *buttons);
+        for ((bit, until), down) in [X, Y].into_iter().zip(&UNTIL).zip(&DOWN) {
+            let lift = before & bit != 0 && (down.load(Ordering::Relaxed) || now < until.load(Ordering::Relaxed));
+            down.store(lift, Ordering::Relaxed);
+            if lift {
+                *buttons &= !bit;
+            }
+        }
+        LIFTED.fetch_add(u32::from(*buttons != before), Ordering::Relaxed);
+        // Never once the map is closed: Y does something else there.
+        if now < PRESSED.load(Ordering::Relaxed) && now < UNTIL[1].load(Ordering::Relaxed) {
+            *buttons |= Y;
         }
     }
     found
@@ -260,12 +274,12 @@ fn replace(mem: &dyn Memory, base: u64) -> Result<(), Refused> {
     Ok(())
 }
 
-/// Whether X can be kept from the game.
+/// Whether they can be kept from the game.
 pub fn ready() -> bool {
     PLACE.load(Ordering::Acquire) != 0
 }
 
-/// To be called while the track is shown: makes X ready, on a thread of its
+/// To be called while the map is open with a pad: makes it ready, on a thread of its
 /// own since the game's memory is searched.
 pub fn prepare(mem: &'static (dyn Memory + Sync), base: u64) {
     let now = tick();
@@ -303,19 +317,26 @@ pub fn news() -> Option<Result<(), Refused>> {
     }
 }
 
-/// Keeps X from the game for now, or gives it back.
-pub fn keep(kept: bool) {
-    UNTIL.store(if kept { tick() + KEPT } else { 0 }, Ordering::Relaxed);
+/// Keeps X, then Y, from the game for now, or gives it back.
+pub fn keep(both: [bool; 2]) {
+    for (kept, until) in both.into_iter().zip(&UNTIL) {
+        until.store(if kept { tick() + KEPT } else { 0 }, Ordering::Relaxed);
+    }
 }
 
-/// How many times the game read a pad, and without its X, since last asked.
+/// Gives the game a short press of Y, while Y is kept.
+pub fn tap() {
+    PRESSED.store(tick() + TAP, Ordering::Relaxed);
+}
+
+/// How many times the game read a pad, and without a button that was down, since last asked.
 pub fn counts() -> (u32, u32) {
     (READ.swap(0, Ordering::Relaxed), LIFTED.swap(0, Ordering::Relaxed))
 }
 
 /// Puts GameInput's function back.
 pub fn stop(mem: &dyn Memory) {
-    keep(false);
+    keep([false, false]);
     let place = PLACE.load(Ordering::Acquire);
     // Another mod may have put its own on top: ours then stays under it, and
     // only passes the calls on. The module stays loaded, see `stay`.
@@ -412,7 +433,7 @@ mod tests {
     }
 
     #[test]
-    fn x_is_lifted_only_while_kept_and_everything_is_put_back() {
+    fn a_button_is_lifted_only_while_kept_and_everything_is_put_back() {
         let mut table = Box::new([0_usize; 24]);
         table[RELEASE] = fake_release as *const () as usize;
         table[CURRENT_READING] = fake_reading as *const () as usize;
@@ -439,19 +460,36 @@ mod tests {
         PAD.store(0x30, Ordering::Relaxed);
         counts();
         assert_eq!(read(), 0x30);
-        keep(true);
+        keep([true, false]);
         assert_eq!((read(), counts()), (0x20, (2, 1)));
         // The replay or the map is over: that press is still not the game's, the next one is.
-        keep(false);
+        keep([false, false]);
         assert_eq!(read(), 0x20);
         PAD.store(0x20, Ordering::Relaxed);
         assert_eq!(read(), 0x20);
         PAD.store(0x30, Ordering::Relaxed);
         assert_eq!(read(), 0x30);
         // Drawing stopped without a word: the game gets X back by itself.
-        keep(true);
+        keep([true, false]);
         std::thread::sleep(std::time::Duration::from_millis(KEPT + 40));
         assert_eq!(read(), 0x30);
+        // Y too, by itself. A short press is given back, for a moment, and only while the map is open.
+        PAD.store(0, Ordering::Relaxed);
+        assert_eq!(read(), 0);
+        PAD.store(0x34, Ordering::Relaxed);
+        keep([false, true]);
+        assert_eq!(read(), 0x14);
+        PAD.store(0x04, Ordering::Relaxed);
+        assert_eq!(read(), 0x04);
+        tap();
+        assert_eq!((read(), read()), (0x24, 0x24));
+        keep([false, false]);
+        assert_eq!(read(), 0x04);
+        keep([false, true]);
+        std::thread::sleep(std::time::Duration::from_millis(TAP + 40));
+        assert_eq!(read(), 0x04);
+        PAD.store(0x30, Ordering::Relaxed);
+        keep([false, false]);
         // Another mod came on top: nothing is put back under it.
         let ours = usize_at(&Here, object[0] + PAD_STATE * 8).unwrap();
         assert!(write(object[0] + PAD_STATE * 8, fake_state as *const () as usize));

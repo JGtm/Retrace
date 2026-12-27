@@ -1,7 +1,7 @@
 //! The player: two buttons, and where the replay is. The game's map uses
 //! nearly the whole pad (A, B, X, both stick clicks, the bumpers, the
-//! triggers, the cross): Y alone is left. X is borrowed while the replay runs,
-//! see `retenue`.
+//! triggers, the cross), and on some missions a short press of Y. X is borrowed
+//! while the replay runs, see `retenue`.
 
 use crate::lecture::Replay;
 
@@ -62,6 +62,11 @@ impl Button {
         }
         self.long = Some(now);
         Press::Long
+    }
+
+    /// Whether a press may begin now.
+    pub fn is_up(&self) -> bool {
+        self.since.is_none()
     }
 
     /// How near the next long press is, from 0 to 1. 0 while it is up.

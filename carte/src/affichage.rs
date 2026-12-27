@@ -18,6 +18,46 @@ const CLOSED_AFTER: f64 = 1.0;
 const LOOK_EVERY: f64 = 1.0;
 const TRACK_FILE: &str = "Retrace.trk";
 
+/// Which part of the track is shown. The file keeps everything.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Period {
+    All,
+    /// Since the game was started.
+    Session,
+    /// The last hours of play, not of the clock.
+    Hours(f32),
+}
+
+impl Period {
+    /// "session", or a number of hours. Anything else shows everything: a
+    /// wrong value must not look like a lost route.
+    fn read(r: &Reglages) -> Self {
+        if r.text("trajet_periode").is_some_and(|v| v.eq_ignore_ascii_case("session")) {
+            return Self::Session;
+        }
+        let hours = r.number("trajet_periode", 0.0, 0.0, 100_000.0);
+        if hours > 0.0 { Self::Hours(hours) } else { Self::All }
+    }
+
+    /// Leaves out what came before. `launched` is how many points there were
+    /// when the game started.
+    fn keep(self, points: &mut Vec<Point>, launched: usize) {
+        let from = match self {
+            Self::All => 0,
+            Self::Session => launched,
+            Self::Hours(hours) => {
+                let end = points.last().map_or(0, |p| p.t);
+                let start = end.saturating_sub((f64::from(hours) * 3_600_000.0) as u64);
+                points.partition_point(|p| p.t < start)
+            }
+        };
+        points.drain(..from.min(points.len()));
+        if let Some(first) = points.first_mut() {
+            first.flags |= BREAK;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     /// The track can be shown on the map.
@@ -32,6 +72,7 @@ pub struct Settings {
     pub played_only: bool,
     /// Times the usual width of the line.
     pub thick: f32,
+    pub period: Period,
 }
 
 impl Settings {
@@ -44,6 +85,7 @@ impl Settings {
             recording: r.bool("trajet_actif", true),
             played_only: r.bool("trajet_personnage_joue", false),
             thick: r.number("trajet_epaisseur", 1.0, 0.5, 2.0),
+            period: Period::read(r),
         }
     }
 }
@@ -129,11 +171,15 @@ impl Tail {
 pub struct Input {
     /// Y or T.
     pub main: bool,
+    /// It is Y on the pad, and it is kept from the game.
+    pub pad: bool,
     /// X or G.
     pub second: bool,
     /// The second one can be used. If not, the first does without it.
     pub two: bool,
     pub shown: Shown,
+    /// Another window is in front.
+    pub away: bool,
 }
 
 /// What the map cost, for the journal.
@@ -152,6 +198,9 @@ pub struct Display {
     files: [(PathBuf, Reglages); 2],
     settings: Settings,
     track_file: PathBuf,
+    /// The track files, and how many points each had when the game started:
+    /// what comes after is the current session.
+    launched: Vec<(PathBuf, usize)>,
     size: Size,
     delay: Delay,
     /// Where the game is in memory, once found.
@@ -165,6 +214,12 @@ pub struct Display {
     /// The replay was running when the button went down: what a press means
     /// must not change when the replay ends during it.
     moving: bool,
+    /// This press did what it is for: nothing more until the button is up.
+    acted: bool,
+    /// The press is on the pad, and the game did not see it begin.
+    on_pad: bool,
+    /// A short press of the pad's button is for the game, see `for_the_game`.
+    passed: bool,
     /// The track, while it is shown.
     shown: Option<(Vec<Spot>, Player)>,
     /// See `next_step`.
@@ -179,7 +234,9 @@ pub struct Display {
 impl Display {
     /// `mods` is the folder of Retrace.trk until `recorded_in`, beside the plugins folder.
     pub fn new(mods: PathBuf) -> Self {
+        let tracks = [mods.with_file_name("plugins"), mods.clone()].map(|dir| dir.join(TRACK_FILE));
         Self {
+            launched: tracks.into_iter().map(|file| (file.clone(), count(&file))).collect(),
             files: [mods.with_file_name("plugins"), mods.clone()].map(|dir| (dir.join(commun::SETTINGS_FILE), Reglages::default())),
             settings: Settings::read(&Reglages::default()),
             track_file: mods.join(TRACK_FILE),
@@ -191,6 +248,9 @@ impl Display {
             button: Button::default(),
             second: Button::default(),
             moving: false,
+            acted: false,
+            on_pad: false,
+            passed: false,
             shown: None,
             step: STEP,
             edged: true,
@@ -248,6 +308,9 @@ impl Display {
         self.delay.push(now, view);
         let input = input();
         let down = input.main;
+        if down && self.button.is_up() {
+            self.on_pad = input.pad;
+        }
         let press = self.button.update(down, now);
         // The second one is the game's own, but for the time of the replay.
         let playing = self.shown.as_ref().is_some_and(|(_, player)| player.playing);
@@ -257,14 +320,37 @@ impl Display {
             self.second = Button::default();
             Press::None
         };
-        match (&mut self.shown, press) {
-            (None, Press::Short) => line = Some(self.show(settings, now, view.centre[2], tail)),
-            // Held during the replay: faster, and it stays so. Held while it stands still: hidden.
-            (Some(_), Press::Long) if !self.moving => {
+        // Another window came in front: that is not letting go, and what is still down after it does nothing.
+        let press = if input.away {
+            self.button = Button::default();
+            Press::None
+        } else {
+            press
+        };
+        if !down {
+            self.acted = false;
+        }
+        // While nothing moves only a long press is ours, and only once.
+        let still = !self.moving;
+        let long = still && press == Press::Long;
+        let wanted = long && !self.acted;
+        self.acted |= long;
+        self.passed |= still && press == Press::Short && self.on_pad;
+        match &mut self.shown {
+            None if wanted => line = Some(self.show(settings, now, view.centre[2], tail)),
+            Some((_, player)) if still && player.done && wanted => {
                 self.shown = None;
                 line = Some("trajet masque".to_owned());
             }
-            (Some((_, player)), _) => {
+            Some((_, player)) if still => {
+                player.advance(dt);
+                if wanted {
+                    player.play_or_pause();
+                    line = Some(if player.playing { "lecture" } else { "pause" }.to_owned());
+                }
+            }
+            // During the replay: a short press stops it, a long one makes it faster, and it stays so.
+            Some((_, player)) => {
                 if !down && !input.second {
                     player.let_go(now);
                 }
@@ -273,34 +359,32 @@ impl Display {
                     player.change(press == Press::Long, !input.two, now);
                 }
                 player.advance(dt);
-                if press != Press::None && self.moving && !player.playing {
+                if !player.playing {
                     // Its end came first: nothing left to pause or to speed up.
-                } else if press == Press::Short && player.done {
-                    self.shown = None;
-                    line = Some("trajet masque".to_owned());
                 } else if press == Press::Short {
                     player.play_or_pause();
-                    line = Some(if player.playing { "lecture" } else { "pause" }.to_owned());
+                    line = Some("pause".to_owned());
                 } else if changed {
                     line = Some(format!("vitesse x{:.1}", player.speed()));
                 }
             }
-            _ => {}
+            None => {}
         }
         if !down {
             self.moving = self.shown.as_ref().is_some_and(|(_, player)| player.playing);
         }
         let view = self.delay.view(now)?;
         let words = if self.french { &barre::FRENCH } else { &barre::ENGLISH };
+        let main = if self.acted { 0.0 } else { self.button.held(now) };
         let Some((spots, player)) = &self.shown else {
-            barre::hint(canvas, screen, input.shown, words);
+            barre::hint(canvas, screen, input.shown, main, words);
             return line;
         };
         let mut scene = Scene { view, screen, step: self.step, edged: self.edged, thick: settings.thick, canvas };
         let shapes = scene.replay(spots, &player.replay, player.at);
         self.edged = scene.edged;
         // A press the end of the replay came during does nothing more.
-        let main = if self.moving && !player.playing { 0.0 } else { self.button.held(now) };
+        let main = if self.moving && !player.playing { 0.0 } else { main };
         let held = barre::Held { main, second: self.second.held(now), two: input.two, now };
         barre::bar(canvas, screen, player, input.shown, &held, words);
         self.step = next_step(self.step, shapes);
@@ -320,19 +404,29 @@ impl Display {
         let file = folder.join(TRACK_FILE);
         let there = file.is_file();
         if there {
+            if !self.launched.iter().any(|(known, _)| *known == file) {
+                self.launched.push((file.clone(), count(&file)));
+            }
             self.track_file = file;
         }
         there
     }
 
-    /// Whether the track is on the map.
-    pub fn track_shown(&self) -> bool {
-        self.shown.is_some()
+    /// Whether the map is on screen: the first button is then sorted here, a
+    /// long press for the track, a short one for the game but during the replay.
+    pub fn map_open(&self) -> bool {
+        self.seen.is_some()
     }
 
-    /// Whether a press of the second button is for the replay, not for the game.
-    pub fn keeps_second(&self) -> bool {
-        self.shown.as_ref().is_some_and(|(_, player)| player.playing)
+    /// Whether a short press of the pad's first button was the game's, since last asked.
+    pub fn for_the_game(&mut self) -> bool {
+        std::mem::take(&mut self.passed)
+    }
+
+    /// Whether the second button, then the first, is kept from the game: X
+    /// during the replay, Y while the map is open.
+    pub fn keeps(&self) -> [bool; 2] {
+        [self.shown.as_ref().is_some_and(|(_, player)| player.playing), self.map_open()]
     }
 
     /// How long the last frame took, in seconds.
@@ -365,16 +459,24 @@ impl Display {
             });
         }
         let recent = points.len() - written;
+        // More points at the start than now: the file was deleted since, all of this one is new.
+        let launched = self.launched.iter().find(|(file, _)| *file == self.track_file).map_or(0, |l| l.1);
+        settings.period.keep(&mut points, if launched > written { 0 } else { launched });
         // Where the other one took over there is a break already. What has no
         // name stays: it may be this one's.
         let alone = settings.played_only && played != Who::Unknown;
         if alone {
             points.retain(|p| p.who == played || p.who == Who::Unknown);
         }
+        let period = match settings.period {
+            Period::All => String::new(),
+            Period::Session => format!(", session en cours : {} points montres", points.len()),
+            Period::Hours(hours) => format!(", {hours} dernieres heures : {} points montres", points.len()),
+        };
         let spots = spots(&points, height);
         let replay = Replay::new(&spots, settings.speed);
         let line = format!(
-            "trajet affiche : {written} points enregistres et {recent} recents, {}, lecture de {:.1} s, vitesse x{:.1}, {} sauts{}",
+            "trajet affiche : {written} points enregistres et {recent} recents, {}, lecture de {:.1} s, vitesse x{:.1}, {} sauts{period}{}",
             if alone { format!("{played:?} seulement") } else { "les deux personnages".to_owned() },
             replay.length(),
             replay.speed,
@@ -391,6 +493,7 @@ impl Display {
         self.shown = None;
         self.button = Button::default();
         self.second = Button::default();
+        (self.moving, self.acted, self.passed) = (false, false, false);
         let c = std::mem::take(&mut self.cost);
         Some(format!(
             "carte fermee : {} images, {:.2} ms en moyenne, {:.2} ms au pire, {} formes au plus",
@@ -400,6 +503,11 @@ impl Display {
             c.shapes
         ))
     }
+}
+
+/// How many points a track file has. None yet: 0.
+fn count(file: &Path) -> usize {
+    std::fs::read(file).ok().and_then(|bytes| track::decode(&bytes)).map_or(0, |points| points.len())
 }
 
 #[cfg(test)]
@@ -444,13 +552,13 @@ mod tests {
 
     fn press(d: &mut Display, g: &Fake, now: f64, tail: &Tail, down: bool) -> (Sheet, Option<String>) {
         let mut sheet = Sheet::default();
-        let line = d.frame(g, now, SCREEN, &mut sheet, &|| Input { main: down, second: false, two: true, shown: Shown::Pad }, |f| f(tail));
+        let line = d.frame(g, now, SCREEN, &mut sheet, &|| Input { main: down, pad: true, second: false, two: true, shown: Shown::Pad, away: false }, |f| f(tail));
         (sheet, line)
     }
 
     /// One frame with the second button.
     fn second(d: &mut Display, g: &Fake, now: f64, down: bool) -> Option<String> {
-        let input = Input { main: false, second: down, two: true, shown: Shown::Pad };
+        let input = Input { main: false, pad: false, second: down, two: true, shown: Shown::Pad, away: false };
         d.frame(g, now, SCREEN, &mut Sheet::default(), &|| input, |f| f(&Tail::default()))
     }
 
@@ -465,6 +573,13 @@ mod tests {
         frame(d, g, now, tail)
     }
 
+    /// A press that is a long one at `now`, and goes on.
+    fn hold(d: &mut Display, g: &Fake, now: f64, tail: &Tail) -> (Sheet, Option<String>) {
+        frame(d, g, now - 0.45, tail);
+        press(d, g, now - 0.42, tail, true);
+        press(d, g, now, tail, true)
+    }
+
     /// The segments of the track.
     fn track(sheet: &Sheet, colour: crate::dessin::Colour) -> Vec<([f32; 2], [f32; 2])> {
         sheet.of(colour).into_iter().filter(|l| l.0[1] == 600.0).collect()
@@ -472,14 +587,87 @@ mod tests {
 
     #[test]
     fn the_options_are_read_and_nothing_plays_by_itself_by_default() {
-        let on = Settings { line: true, animation: false, speed: None, recording: true, played_only: false, thick: 1.0 };
+        let on = Settings { line: true, animation: false, speed: None, recording: true, played_only: false, thick: 1.0, period: Period::All };
         assert_eq!(Settings::read(&Reglages::default()), on);
-        let r = Reglages::from_text("trajet_trace = 0\ntrajet_animation = 1\ntrajet_vitesse = 20\ntrajet_actif = 0\ntrajet_personnage_joue = 1\ntrajet_epaisseur = 1,5\n");
-        let other = Settings { line: false, animation: true, speed: Some(20.0), recording: false, played_only: true, thick: 1.5 };
+        let r = Reglages::from_text("trajet_trace = 0\ntrajet_animation = 1\ntrajet_vitesse = 20\ntrajet_actif = 0\ntrajet_personnage_joue = 1\ntrajet_epaisseur = 1,5\ntrajet_periode = 2\n");
+        let other = Settings { line: false, animation: true, speed: Some(20.0), recording: false, played_only: true, thick: 1.5, period: Period::Hours(2.0) };
         assert_eq!(Settings::read(&r), other);
         for wrong in ["0.1", "5", "large"] {
             assert_eq!(Settings::read(&Reglages::from_text(&format!("trajet_epaisseur = {wrong}"))).thick, 1.0);
         }
+        let period = |value: &str| Settings::read(&Reglages::from_text(&format!("trajet_periode = {value}"))).period;
+        assert_eq!([period("Session"), period("0,5"), period("100")], [Period::Session, Period::Hours(0.5), Period::Hours(100.0)]);
+        assert_eq!(["tout", "0", "-3", "NaN", "inf", "hier", ""].map(period), [Period::All; 7]);
+    }
+
+    #[test]
+    fn only_the_last_hours_are_shown_and_the_file_keeps_everything() {
+        const HOUR: u64 = 3_600_000;
+        let way: Vec<(f32, u64)> = (0..=5).map(|h| (h as f32 * 100.0, h * HOUR)).collect();
+        let f = Folder::new("heures", "", &way);
+        let before = std::fs::read(f.0.join(TRACK_FILE)).unwrap();
+        for (value, lines) in [("tout", 5), ("1", 1), ("2", 2), ("3,5", 3), ("100", 5)] {
+            std::fs::write(f.0.join("ReglagesMods.ini"), format!("trajet_periode = {value}\n")).unwrap();
+            let mut d = Display::new(f.0.clone());
+            let (sheet, line) = hold(&mut d, &game(), 1.0, &Tail::default());
+            let seen = track(&sheet, BLUE);
+            assert_eq!((seen.len(), seen.last().unwrap().1), (lines, [1460.0, 600.0]), "{value}");
+            assert!(line.unwrap().contains("6 points enregistres et 0 recents"));
+            assert!(d.shown.unwrap().0[0].flags & BREAK != 0, "nothing comes before the first point shown");
+        }
+        assert_eq!(std::fs::read(f.0.join(TRACK_FILE)).unwrap(), before);
+    }
+
+    #[test]
+    fn the_current_session_starts_with_the_game_not_with_the_map() {
+        let f = Folder::new("session", "trajet_periode = session\n", &[(0.0, 0), (100.0, 10_000), (200.0, 20_000)]);
+        let mut d = Display::new(f.0.clone());
+        // Nothing walked yet: an empty map, and playing it does no harm.
+        let (sheet, line) = hold(&mut d, &game(), 1.0, &Tail::default());
+        assert!(track(&sheet, BLUE).is_empty() && line.unwrap().contains("3 points enregistres"));
+        hold(&mut d, &game(), 2.0, &Tail::default());
+        // This session, with a teleport in it: that does not start a new one.
+        let mut e = Encoder::default();
+        let bytes: Vec<u8> = [(300.0, 0, BREAK), (400.0, 1_000, 0), (50.0, 2_000, BREAK), (60.0, 3_000, 0)]
+            .into_iter()
+            .flat_map(|(x, t, flags)| {
+                e.encode(&Point { x, y: 0.0, z: Some(0.0), t, mode: Mode::Foot, flags, who: Who::Unknown, vehicle: Default::default() })
+            })
+            .collect();
+        TrackFile::new(f.0.join(TRACK_FILE)).append(&bytes).unwrap();
+        d.close();
+        let (sheet, _) = hold(&mut d, &game(), 5.0, &Tail::default());
+        assert_eq!(track(&sheet, BLUE), [([1260.0, 600.0], [1360.0, 600.0]), ([1010.0, 600.0], [1020.0, 600.0])]);
+        // What is not in the file yet is of this session too.
+        let mut tail = Tail::default();
+        tail.push([500.0, 0.0, 0.0], 0, Who::Unknown, false);
+        tail.push([600.0, 0.0, 0.0], 250, Who::Unknown, false);
+        let (sheet, _) = hold(&mut Display::new(f.0.clone()), &game(), 1.0, &tail);
+        assert_eq!(track(&sheet, BLUE), [([1460.0, 600.0], [1560.0, 600.0])]);
+        // The recorder is found elsewhere, after the start: what its file had then is older.
+        let other = Folder::new("session-ailleurs", "", &[(0.0, 0), (100.0, 10_000)]);
+        assert!(d.recorded_in(&other.0));
+        d.close();
+        assert!(track(&hold(&mut d, &game(), 9.0, &Tail::default()).0, BLUE).is_empty());
+        // The file was deleted during the game: all of the new one is of this session.
+        std::fs::remove_file(f.0.join(TRACK_FILE)).unwrap();
+        TrackFile::new(f.0.join(TRACK_FILE)).append(&bytes[..2 * track::POINT_LEN]).unwrap();
+        assert!(d.recorded_in(&f.0));
+        d.close();
+        assert_eq!(track(&hold(&mut d, &game(), 13.0, &Tail::default()).0, BLUE).len(), 1);
+    }
+
+    #[test]
+    fn the_track_in_plugins_is_counted_from_the_start_too() {
+        let mods = Folder::new("depart/mods", "trajet_periode = session\n", &[]);
+        let plugins = Folder::new("depart/plugins", "", &[(0.0, 0), (100.0, 10_000)]);
+        let mut d = Display::new(mods.0.clone());
+        // Written before the recorder is found: still of this session.
+        let (x, t, flags) = (300.0, 0, BREAK);
+        let more = Encoder::default().encode(&Point { x, y: 0.0, z: Some(0.0), t, mode: Mode::Foot, flags, who: Who::Unknown, vehicle: Default::default() });
+        TrackFile::new(plugins.0.join(TRACK_FILE)).append(&more).unwrap();
+        assert!(d.recorded_in(&plugins.0));
+        assert!(hold(&mut d, &game(), 1.0, &Tail::default()).1.unwrap().contains("session en cours : 1 points montres"));
     }
 
     #[test]
@@ -493,12 +681,12 @@ mod tests {
         assert!(line.is_none() && track(&sheet, BLUE).is_empty());
         assert!(sheet.words("RETRACE") > 0 && sheet.rects.is_empty());
         // Shown whole, and it stays so.
-        let (sheet, line) = tap(&mut d, &g, 100.0, &none);
+        let (sheet, line) = hold(&mut d, &g, 100.0, &none);
         assert!(line.unwrap().contains("3 points enregistres et 0 recents, les deux personnages, lecture de 20.0 s, vitesse x1.0, 0 sauts"));
-        assert_eq!((track(&sheet, BLUE).len(), sheet.words("PLAY")), (2, 5));
+        assert_eq!((track(&sheet, BLUE).len(), sheet.words("PLAY"), sheet.words("HIDE")), (2, 5, 0));
         assert_eq!(track(&frame(&mut d, &g, 100.8, &none).0, BLUE).len(), 2);
         // Played from the start; the view is missing for one frame.
-        assert_eq!(tap(&mut d, &g, 101.0, &none).1.unwrap(), "lecture");
+        assert_eq!(hold(&mut d, &g, 101.0, &none).1.unwrap(), "lecture");
         g.show(false);
         assert!(frame(&mut d, &g, 101.5, &none).0.lines.is_empty());
         g.show(true);
@@ -512,7 +700,8 @@ mod tests {
         // Paused: it does not move. Played again, then Y held: twice as fast, and it stays so.
         assert_eq!(track(&frame(&mut d, &g, 107.0, &none).0, faded(Who::Unknown)), done);
         let place = |sheet: &Sheet| track(sheet, faded(Who::Unknown))[0].1[0].round();
-        assert_eq!(tap(&mut d, &g, 107.5, &none).1.unwrap(), "lecture");
+        assert_eq!(hold(&mut d, &g, 107.5, &none).1.unwrap(), "lecture");
+        frame(&mut d, &g, 107.5, &none);
         assert_eq!(place(&press(&mut d, &g, 107.7, &none, true).0), 1015.0);
         let (sheet, line) = press(&mut d, &g, 108.2, &none, true);
         assert_eq!(line.unwrap(), "vitesse x2.0");
@@ -539,7 +728,7 @@ mod tests {
         assert!(d.shown.as_ref().is_some_and(|(_, p)| p.whole() && !p.playing));
         frame(&mut d, &g, 115.2, &none);
         assert!(d.shown.is_some());
-        // Y held while it stands still: hidden, once.
+        // Y held once it is over: hidden, once.
         frame(&mut d, &g, 115.7, &none);
         press(&mut d, &g, 115.8, &none, true);
         let (sheet, line) = press(&mut d, &g, 116.3, &none, true);
@@ -555,31 +744,32 @@ mod tests {
         let (g, none) = (game(), Tail::default());
         let mut d = Display::new(f.0.clone());
         frame(&mut d, &g, 1.0, &none);
-        assert!(second(&mut d, &g, 1.1, true).is_none() && !d.keeps_second() && !d.track_shown());
-        tap(&mut d, &g, 1.5, &none);
-        assert!(d.track_shown() && !d.keeps_second());
+        assert!(second(&mut d, &g, 1.1, true).is_none() && !d.keeps()[0] && d.shown.is_none());
+        hold(&mut d, &g, 1.5, &none);
+        assert!(d.shown.is_some() && !d.keeps()[0]);
         // Down since before the replay: it does nothing here until it is up.
         second(&mut d, &g, 1.6, true);
-        assert!(!d.keeps_second());
-        assert_eq!(tap(&mut d, &g, 2.0, &none).1.unwrap(), "lecture");
-        assert!(d.keeps_second());
+        assert!(!d.keeps()[0]);
+        assert_eq!(hold(&mut d, &g, 2.0, &none).1.unwrap(), "lecture");
+        assert!(d.keeps()[0]);
         // Held when the end comes: nothing more happens.
         for i in 0..18 {
             frame(&mut d, &g, 2.5 + f64::from(i) * 0.5, &none);
         }
         second(&mut d, &g, 11.8, true);
         assert!(second(&mut d, &g, 12.05, true).is_none());
-        assert!(d.shown.as_ref().is_some_and(|(_, p)| !p.playing) && !d.keeps_second());
+        assert!(d.shown.as_ref().is_some_and(|(_, p)| !p.playing) && !d.keeps()[0]);
         assert!(second(&mut d, &g, 12.6, true).is_none());
         assert!(second(&mut d, &g, 12.7, false).is_none());
         assert!(d.shown.as_ref().is_some_and(|(_, p)| p.whole()));
         // The map closes during a replay: the game has it back.
-        tap(&mut d, &g, 13.0, &none);
-        tap(&mut d, &g, 13.5, &none);
-        assert_eq!(tap(&mut d, &g, 14.0, &none).1.unwrap(), "lecture");
+        hold(&mut d, &g, 13.0, &none);
+        hold(&mut d, &g, 13.5, &none);
+        assert_eq!(hold(&mut d, &g, 14.0, &none).1.unwrap(), "lecture");
         g.open(false);
+        assert_eq!(d.keeps(), [true, true]);
         frame(&mut d, &g, 14.1, &none);
-        assert!(!d.keeps_second());
+        assert_eq!(d.keeps(), [false, false]);
     }
 
     #[test]
@@ -589,24 +779,90 @@ mod tests {
         for held in [0.2, 0.6] {
             let mut d = Display::new(f.0.clone());
             frame(&mut d, &g, 2.5, &none);
-            tap(&mut d, &g, 2.7, &none);
-            assert_eq!(tap(&mut d, &g, 3.0, &none).1.unwrap(), "lecture");
+            hold(&mut d, &g, 2.7, &none);
+            assert_eq!(hold(&mut d, &g, 3.0, &none).1.unwrap(), "lecture");
             for i in 1..=19 {
                 frame(&mut d, &g, 3.0 + f64::from(i) * 0.5, &none);
             }
             frame(&mut d, &g, 12.8, &none);
             press(&mut d, &g, 12.9, &none, true);
             for t in [13.05, 12.9 + held] {
-                assert!(press(&mut d, &g, t, &none, true).1.is_none());
+                let (sheet, line) = press(&mut d, &g, t, &none, true);
+                assert!(line.is_none() && sheet.lines.iter().all(|l| l.2 != crate::barre::PINK), "nor does a circle fill");
             }
             assert!(frame(&mut d, &g, 13.6, &none).1.is_none());
             assert!(d.shown.as_ref().is_some_and(|(_, p)| p.whole() && !p.playing), "held {held} s");
-            // Read to the end: the next press hides it, and the one after shows it, not played yet.
-            assert_eq!(tap(&mut d, &g, 14.0, &none).1.unwrap(), "trajet masque");
+            assert!(!d.for_the_game(), "it was for the replay");
+            // Read to the end: held, it hides the track, then shows it, not played yet.
+            assert_eq!(hold(&mut d, &g, 14.0, &none).1.unwrap(), "trajet masque");
             assert!(d.shown.is_none());
-            assert!(tap(&mut d, &g, 14.5, &none).1.unwrap().starts_with("trajet affiche"));
-            assert_eq!(tap(&mut d, &g, 15.0, &none).1.unwrap(), "lecture");
+            assert!(hold(&mut d, &g, 14.5, &none).1.unwrap().starts_with("trajet affiche"));
+            assert_eq!(hold(&mut d, &g, 15.0, &none).1.unwrap(), "lecture");
         }
+    }
+
+    #[test]
+    fn a_short_press_is_the_games_and_a_long_one_does_one_thing() {
+        let f = Folder::new("short", "trajet_vitesse = 1\n", &[(0.0, 0), (100.0, 10_000)]);
+        let (g, none) = (game(), Tail::default());
+        let mut d = Display::new(f.0.clone());
+        // Down since before the map: neither ours nor the game's.
+        press(&mut d, &g, 1.0, &none, true);
+        assert!(frame(&mut d, &g, 1.1, &none).1.is_none() && !d.for_the_game() && d.map_open());
+        // Hidden, shown, paused: nothing happens here, the game has it, once.
+        let mine = |d: &mut Display, now: f64| (tap(d, &g, now, &none).1, d.for_the_game(), d.for_the_game());
+        assert_eq!(mine(&mut d, 2.0), (None, true, false));
+        assert!(d.shown.is_none());
+        // Its circle fills, then is empty: held on, it does not go to the next step.
+        let filled = |s: &Sheet| s.lines.iter().filter(|l| l.2 == crate::barre::PINK).count();
+        frame(&mut d, &g, 2.5, &none);
+        press(&mut d, &g, 2.6, &none, true);
+        assert_eq!(filled(&press(&mut d, &g, 2.8, &none, true).0), 20);
+        assert!(press(&mut d, &g, 3.1, &none, true).1.unwrap().starts_with("trajet affiche"));
+        for i in 1..=8 {
+            let (sheet, line) = press(&mut d, &g, 3.1 + f64::from(i) * 0.3, &none, true);
+            assert_eq!((filled(&sheet), line), (0, None));
+        }
+        assert!(frame(&mut d, &g, 5.6, &none).1.is_none() && !d.for_the_game());
+        assert_eq!(mine(&mut d, 6.0), (None, true, false));
+        assert!(!d.shown.as_ref().unwrap().1.playing);
+        // Played, and held on: it does not go faster. Up, then held: it does.
+        assert_eq!(hold(&mut d, &g, 7.0, &none).1.unwrap(), "lecture");
+        assert!(press(&mut d, &g, 7.7, &none, true).1.is_none());
+        assert_eq!(d.shown.as_ref().unwrap().1.speed(), 1.0);
+        assert_eq!(hold(&mut d, &g, 8.5, &none).1.unwrap(), "vitesse x2.0");
+        // The replay has the short press. Paused, the game has it again.
+        frame(&mut d, &g, 8.6, &none);
+        assert_eq!(mine(&mut d, 9.0), (Some("pause".to_owned()), false, false));
+        assert_eq!(mine(&mut d, 9.5), (None, true, false));
+        assert_eq!(hold(&mut d, &g, 10.2, &none).1.unwrap(), "lecture");
+        // The T key is not the pad's: the game is given nothing.
+        let mut d = Display::new(f.0.clone());
+        for (now, main) in [(1.0, false), (1.1, true), (1.2, false)] {
+            d.frame(&g, now, SCREEN, &mut Sheet::default(), &|| Input { main, pad: false, second: false, two: true, shown: Shown::Keys, away: false }, |f| f(&none));
+        }
+        assert!(!d.for_the_game());
+        // One the game saw begin, before Y was kept from it: not given again.
+        let step = |d: &mut Display, now: f64, main: bool, pad: bool, away: bool| {
+            let input = Input { main, pad, second: false, two: true, shown: Shown::Pad, away };
+            d.frame(&g, now, SCREEN, &mut Sheet::default(), &|| input, |f| f(&none))
+        };
+        step(&mut d, 1.3, true, false, false);
+        step(&mut d, 1.4, true, true, false);
+        step(&mut d, 1.5, false, true, false);
+        assert!(!d.for_the_game());
+        // Another window comes in front during a press: it is not over. Back with it still down: nothing.
+        step(&mut d, 1.6, true, true, false);
+        step(&mut d, 1.65, false, false, true);
+        step(&mut d, 1.7, true, true, false);
+        assert!(step(&mut d, 2.3, true, true, false).is_none() && d.shown.is_none());
+        step(&mut d, 2.4, false, true, false);
+        assert!(!d.for_the_game());
+        // The map closes just after a press: it is not for the street.
+        tap(&mut d, &g, 3.0, &none);
+        g.open(false);
+        frame(&mut d, &g, 3.1, &none);
+        assert!(!d.for_the_game() && !d.map_open());
     }
 
     #[test]
@@ -615,7 +871,7 @@ mod tests {
         let (g, none) = (game(), Tail::default());
         let mut d = Display::new(f.0.clone());
         frame(&mut d, &g, 1.0, &none);
-        let (sheet, _) = tap(&mut d, &g, 1.5, &none);
+        let (sheet, _) = hold(&mut d, &g, 1.5, &none);
         assert_eq!(sheet.words("PAUSE"), 5, "the option plays at once");
         d.french = true;
         assert_eq!(frame(&mut d, &g, 1.55, &none).0.words("ACCELERER"), 5);
@@ -631,11 +887,11 @@ mod tests {
     fn turned_off_in_the_settings_not_even_the_hint_is_drawn() {
         let f = Folder::new("hidden", "trajet_trace = 0\n", &[(0.0, 0), (100.0, 10_000)]);
         let mut d = Display::new(f.0.clone());
-        let (sheet, line) = tap(&mut d, &game(), 1.0, &Tail::default());
+        let (sheet, line) = hold(&mut d, &game(), 1.0, &Tail::default());
         assert!(sheet.lines.is_empty() && sheet.texts.is_empty() && line.is_none());
         std::fs::write(f.0.join("ReglagesMods.ini"), "trajet_trace = 1\n; plus long\n").unwrap();
         frame(&mut d, &game(), 3.5, &Tail::default());
-        assert_eq!(track(&tap(&mut d, &game(), 4.0, &Tail::default()).0, BLUE).len(), 1);
+        assert_eq!(track(&hold(&mut d, &game(), 4.0, &Tail::default()).0, BLUE).len(), 1);
         std::fs::write(f.0.join("ReglagesMods.ini"), "trajet_trace = 0\n").unwrap();
         let (sheet, line) = frame(&mut d, &game(), 6.5, &Tail::default());
         assert!(sheet.lines.is_empty() && line.unwrap().starts_with("carte fermee"));
@@ -660,14 +916,18 @@ mod tests {
         tail.push([50.0, 0.0, 0.0], 250, Who::Jason, false);
         tail.push([10.0, 0.0, 0.0], 500, Who::Unknown, false); // no answer this time
         assert_eq!((tail.0.len(), tail.played()), (3, Who::Jason));
-        let (sheet, line) = tap(&mut Display::new(f.0.clone()), &game(), 1.0, &tail);
+        let (sheet, line) = hold(&mut Display::new(f.0.clone()), &game(), 1.0, &tail);
         assert!(line.unwrap().contains("les deux personnages"));
         assert_eq!(track(&sheet, BLUE), [([1260.0, 600.0], [1360.0, 600.0]), ([1010.0, 600.0], [970.0, 600.0])]);
         assert_eq!(track(&sheet, PEACH), [([960.0, 600.0], [1060.0, 600.0]), ([1060.0, 600.0], [1010.0, 600.0])]);
         // Only the one being played: the same way, without the other's.
         std::fs::write(f.0.join("ReglagesMods.ini"), "trajet_personnage_joue = 1\n").unwrap();
-        let (alone, line) = tap(&mut Display::new(f.0.clone()), &game(), 1.0, &tail);
+        let (alone, line) = hold(&mut Display::new(f.0.clone()), &game(), 1.0, &tail);
         assert!(line.unwrap().contains("Jason seulement"));
+        // The journal counts what is drawn: two points of the file and two recent ones, all Jason's.
+        std::fs::write(f.0.join("ReglagesMods.ini"), "trajet_personnage_joue = 1\ntrajet_periode = 1\n").unwrap();
+        let (_, line) = hold(&mut Display::new(f.0.clone()), &game(), 1.0, &tail);
+        assert!(line.as_ref().unwrap().contains("1 dernieres heures : 4 points montres"), "{line:?}");
         assert!(track(&alone, PEACH).is_empty());
         assert_eq!(track(&alone, BLUE), track(&sheet, BLUE));
     }
@@ -691,7 +951,7 @@ mod tests {
         let (old, new) = (Folder::new("ancien", "", &[(0.0, 0)]), Folder::new("nouveau", "", &[(0.0, 0), (100.0, 60_000)]));
         let mut d = Display::new(old.0.clone());
         assert!(d.recorded_in(&new.0));
-        assert!(tap(&mut d, &game(), 1.0, &Tail::default()).1.unwrap().starts_with("trajet affiche : 2 points"));
+        assert!(hold(&mut d, &game(), 1.0, &Tail::default()).1.unwrap().starts_with("trajet affiche : 2 points"));
     }
 
     #[test]
@@ -728,7 +988,7 @@ mod tests {
         std::fs::remove_file(copy.0.join(TRACK_FILE)).unwrap();
         let mut d = Display::new(mods.0.clone());
         assert!(!d.recorded_in(&copy.0));
-        assert!(tap(&mut d, &game(), 1.0, &Tail::default()).1.unwrap().starts_with("trajet affiche : 2 points"));
+        assert!(hold(&mut d, &game(), 1.0, &Tail::default()).1.unwrap().starts_with("trajet affiche : 2 points"));
     }
 
     #[test]
@@ -770,7 +1030,7 @@ mod tests {
         let more: Vec<f32> = door.after(Some(&arrival), Some(14_900)).iter().map(|p| p.x).collect();
         assert_eq!(more, [112.0]);
         let f = Folder::new("tail", "", &[(0.0, 0), (100.0, 10_000)]);
-        let (sheet, line) = tap(&mut Display::new(f.0.clone()), &game(), 1.0, &tail);
+        let (sheet, line) = hold(&mut Display::new(f.0.clone()), &game(), 1.0, &tail);
         assert!(line.unwrap().contains("2 points enregistres et 4 recents"));
         assert_eq!(track(&sheet, BLUE).last().unwrap().1, [1900.0, 600.0]);
     }

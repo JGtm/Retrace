@@ -1,8 +1,9 @@
 //! The bar and the button hints, in the look of the game's own map: its font
 //! and its button pictures when VISE has them, its sizes and its colours.
 //! No box: the words have a dark edge, as the game's own hints on its map, and
-//! the bar is its slider. Sizes measured on the game's screens by VISE's UI kit (MIT),
-//! for a screen 1080 pixels high.
+//! the bar is its slider. The hints go on with the column the game has at the
+//! bottom right. Sizes measured on the game's screens by VISE's UI kit (MIT) and
+//! on a picture of its map, for a screen of 1920 by 1080.
 
 use crate::dessin::{Canvas, Colour};
 use crate::lecteur::Player;
@@ -22,32 +23,39 @@ pub const PINK: Colour = rgb(253, 138, 180, 1.0);
 /// A picture in its own colours.
 const PLAIN: Colour = [1.0; 4];
 
-/// The height of capitals.
-const CAP: f32 = 17.6;
-const SPACING: f32 = 1.35;
+/// The height of capitals and the space between letters: measured on pictures
+/// of the game's map, on its own hints and on ours.
+const CAP: f32 = 18.1;
+const SPACING: f32 = 0.45;
 const OUTLINE: f32 = 1.55;
-const BUTTON: f32 = 31.0;
+const BUTTON: f32 = 30.0;
+/// The dark edge past the picture of the button.
+const RIM: f32 = 0.4;
 const KEY: f32 = 28.0;
-const WORD_GAP: f32 = 11.0;
-const PAIR_GAP: f32 = 26.0;
-/// The middle of the hints, from the bottom: level with the game's last one.
-const HINTS: f32 = 43.0;
+const WORD_GAP: f32 = 11.5;
+/// The game's own hints on its map: the middle of their buttons from the right
+/// of the screen, that of the last one from the bottom, and from one to the next.
+const COLUMN: f32 = 53.5;
+const LAST: f32 = 43.0;
+const LINE: f32 = 52.0;
+/// The lines of the game, under ours.
+const GAME_LINES: f32 = 5.0;
 const WIDTH: f32 = 480.0;
-/// The middle of the slider, from the bottom.
-const SLIDER: f32 = 84.0;
+/// The middle of the slider, from the bottom: level with the game's last hint.
+const SLIDER: f32 = LAST;
 const SLIDER_HEIGHT: f32 = 13.0;
 /// The mark at the end of its pink part.
 const MARK: [f32; 2] = [5.0, 17.0];
 /// The circle of a button to hold: how far it is around the button, and its line.
-const RING_GAP: f32 = 2.6;
-const RING: f32 = 2.6;
+const RING_GAP: f32 = 1.6;
+const RING: f32 = 2.2;
 /// How much of it shows before the button is held.
 const RING_REST: f32 = 0.75;
 /// Lines in a whole circle.
 const RING_STEPS: f32 = 40.0;
 /// The speed while it changes: its height, and its bottom from that of the screen.
 const SPEED_CAP: f32 = 30.0;
-const SPEED: f32 = 108.0;
+const SPEED: f32 = SLIDER + 24.0;
 
 /// Places are left, top, width, height in the picture's pixels.
 #[derive(Clone, Copy, Debug)]
@@ -119,6 +127,11 @@ struct Hint {
 
 fn tap(word: &'static str) -> Hint {
     Hint { word, second: false, ring: None }
+}
+
+/// The first button, to be held.
+fn hold(word: &'static str, full: f32) -> Hint {
+    Hint { word, second: false, ring: Some(full) }
 }
 
 /// What is written on the map.
@@ -210,11 +223,13 @@ impl Pen<'_> {
         };
         let place = [x, y - side / 2.0, side, side];
         if shown == Shown::Pad {
+            let centre = [x + side / 2.0, y];
             if let Some((atlas, &icon)) = self.canvas.atlas().and_then(|a| Some((a, a.icons.get(icon)?))) {
+                // The dark edge of the game's: the picture's own is cut thin.
+                self.canvas.disc(centre, side / 2.0 + RIM * u, EDGE);
                 self.canvas.image(atlas, place, icon, PLAIN);
                 return;
             }
-            let centre = [x + side / 2.0, y];
             self.canvas.disc(centre, side / 2.0, INK);
             self.canvas.disc(centre, side / 2.0 - 2.0 * u, WORD);
         } else {
@@ -225,13 +240,14 @@ impl Pen<'_> {
         self.word(letter, [left, y - cap / 2.0], cap, INK);
     }
 
-    /// The circle around a button to hold. It fills from the top, clockwise.
+    /// The circle around a button to hold, dark up to the button: no map shows
+    /// between them. It fills from the top, clockwise.
     /// `radius` is that of the middle of its line.
     fn ring(&mut self, centre: [f32; 2], radius: f32, full: f32) {
         let u = self.u;
         let line = RING * u;
         let edge = 1.2 * u;
-        self.canvas.ring(centre, radius, EDGE, line + 2.0 * edge);
+        self.canvas.disc(centre, radius + line / 2.0 + edge, EDGE);
         self.canvas.ring(centre, radius, faint(WORD, RING_REST), line);
         let steps = (full * RING_STEPS).ceil();
         let at = |i: f32| {
@@ -253,28 +269,23 @@ impl Pen<'_> {
         self.word(text, at, cap, faint(WORD, alpha));
     }
 
-    /// Words, each before its button, in the middle of the bottom of the
-    /// screen.
+    /// Words, each before its button, one above the other over the game's own.
+    /// The first of the list is the lowest: it stays in place when others come.
     fn hints(&mut self, screen: [f32; 2], shown: Shown, list: &[Hint]) {
         let (u, cap) = (self.u, CAP * self.u);
         // A key is square: its circle goes around the corners.
         let (side, across) = if shown == Shown::Pad { (BUTTON * u, BUTTON * u) } else { (KEY * u, KEY * u * 1.3) };
         let radius = across / 2.0 + (RING_GAP + RING / 2.0) * u;
-        // What the circle takes on each side of the button.
-        let around = |hint: &Hint| if hint.ring.is_some() { radius + RING / 2.0 * u - side / 2.0 } else { 0.0 };
-        let wide = |pen: &Self, hint: &Hint| pen.width(hint.word, cap) + WORD_GAP * u + side + 2.0 * around(hint);
-        let total: f32 = list.iter().map(|hint| wide(self, hint)).sum::<f32>() + PAIR_GAP * u * (list.len() - 1) as f32;
-        let mut x = (screen[0] - total) / 2.0;
-        let y = screen[1] - HINTS * u;
-        for hint in list {
-            self.edged(hint.word, [x, y - cap / 2.0], cap, 1.0);
-            let end = x + wide(self, hint);
-            let left = end - around(hint) - side;
+        let middle = screen[0] - COLUMN * u;
+        // The words end where the game's do, a circle or not.
+        let end = middle - (BUTTON / 2.0 + WORD_GAP) * u;
+        for (i, hint) in list.iter().enumerate() {
+            let y = screen[1] - (LAST + LINE * (GAME_LINES + i as f32)) * u;
+            self.edged(hint.word, [end - self.width(hint.word, cap), y - cap / 2.0], cap, 1.0);
             if let Some(full) = hint.ring {
-                self.ring([left + side / 2.0, y], radius, full);
+                self.ring([middle, y], radius, full);
             }
-            self.button(shown, hint.second, left, y);
-            x = end + PAIR_GAP * u;
+            self.button(shown, hint.second, middle - side / 2.0, y);
         }
     }
 }
@@ -295,34 +306,32 @@ fn times(speed: f64, words: &Words) -> String {
 }
 
 fn pen(canvas: &mut dyn Canvas, screen: [f32; 2]) -> Pen<'_> {
-    Pen { canvas, u: screen[1] / 1080.0 }
+    // As the game's own: no bigger on a screen that is only higher.
+    Pen { canvas, u: (screen[0] / 1920.0).min(screen[1] / 1080.0) }
 }
 
-/// What the button does while the track is hidden.
-pub fn hint(canvas: &mut dyn Canvas, screen: [f32; 2], shown: Shown, words: &Words) {
-    pen(canvas, screen).hints(screen, shown, &[tap(words.show)]);
+/// What the button does while the track is hidden. `held` is how far it is.
+pub fn hint(canvas: &mut dyn Canvas, screen: [f32; 2], shown: Shown, held: f32, words: &Words) {
+    pen(canvas, screen).hints(screen, shown, &[hold(words.show, held)]);
 }
 
-/// Where the replay is, its speed while it changes, and the buttons. Between
-/// the game's list, on the left, and its own hints, on the right.
+/// Where the replay is and its speed while it changes, in the middle of the
+/// bottom, and the buttons.
 pub fn bar(canvas: &mut dyn Canvas, screen: [f32; 2], player: &Player, shown: Shown, held: &Held, words: &Words) {
     let mut pen = pen(canvas, screen);
     let u = pen.u;
     // At the last speed the circle stays full: there is nothing more to wait for.
     let full = |faster: bool, held: f32| if held > 0.0 && player.at_the_end(faster) { 1.0 } else { held };
-    let hold = |word, second, full| Hint { word, second, ring: Some(full) };
     let hints: &[Hint] = if player.playing && held.two {
         &[
             tap(words.pause),
-            hold(words.slower, true, full(false, held.second)),
-            hold(words.faster, false, full(true, held.main)),
+            hold(words.faster, full(true, held.main)),
+            Hint { second: true, ..hold(words.slower, full(false, held.second)) },
         ]
     } else if player.playing {
-        &[tap(words.pause), hold(words.speed, false, held.main)]
-    } else if player.done {
-        &[tap(words.hide)]
+        &[tap(words.pause), hold(words.speed, held.main)]
     } else {
-        &[tap(words.play), hold(words.hide, false, held.main)]
+        &[hold(if player.done { words.hide } else { words.play }, held.main)]
     };
     if let Some((speed, alpha)) = player.told(held.now) {
         let (text, cap) = (times(speed, words), SPEED_CAP * u);
@@ -351,6 +360,8 @@ pub mod tests {
     use crate::lecteur::tests::player;
 
     const SCREEN: [f32; 2] = [1920.0, 1200.0];
+    /// As on the game's own: the width decides here.
+    const U: f32 = 1.0;
 
     /// Letters 10 wide and 20 high in a place of 14 by 30.
     fn letters() -> &'static Atlas {
@@ -386,19 +397,26 @@ pub mod tests {
     }
 
     #[test]
-    fn the_hint_is_the_word_with_a_dark_edge_then_the_games_button_in_the_middle() {
-        let s = sheet(true, |s| hint(s, SCREEN, Shown::Pad, &FRENCH));
+    fn the_hint_is_the_word_with_a_dark_edge_then_the_games_button_over_the_games_own() {
+        let s = sheet(true, |s| hint(s, SCREEN, Shown::Pad, 0.0, &FRENCH));
         // TRAJET five times, then the button.
         assert_eq!(s.images.len(), 6 * 5 + 1);
         assert_eq!(s.images.iter().filter(|i| i.2 == EDGE).count(), 24);
         let button = s.images.last().unwrap();
         assert_eq!(button.1, [500.0, 500.0, 40.0, 40.0]);
-        // The first letter's ink starts 2 to the right of its place, scaled.
-        let k = CAP * SCREEN[1] / 1080.0 / 20.0;
-        let left = s.images[24].0[0] + 2.0 * k;
-        let right = button.0[0] + button.0[2];
-        assert!((left + right - SCREEN[0]).abs() < 0.01, "{left} {right}");
+        // On a picture of the game's map, 1920 by 1080: its buttons have their middle at 1866.5, its last at 1037, its
+        // words end at 1839, and there is a line every 52.
+        let [x, y, w, h] = button.0;
+        assert_eq!((x + w / 2.0, SCREEN[1] - y - h / 2.0), (1866.5, 43.0 + 5.0 * 52.0));
+        let last = s.images[29].0;
+        let k = CAP * U / 20.0;
+        assert!((last[0] + 12.0 * k - 1840.0).abs() < 1.0, "{last:?}");
         assert!(s.texts.is_empty());
+        // Wider than usual: the height decides, still from the right.
+        let wide = sheet(true, |s| hint(s, [5120.0, 1440.0], Shown::Pad, 0.0, &FRENCH));
+        let [x, y, w, h] = wide.images.last().unwrap().0;
+        let k = 1440.0 / 1080.0;
+        assert!((5120.0 - x - w / 2.0 - 53.5 * k).abs() < 0.01 && (1440.0 - y - h / 2.0 - 303.0 * k).abs() < 0.01 && (w - 30.0 * k).abs() < 0.01);
     }
 
     #[test]
@@ -421,10 +439,10 @@ pub mod tests {
 
     #[test]
     fn without_the_games_font_vises_own_writes_the_same_words() {
-        let s = sheet(false, |s| hint(s, SCREEN, Shown::Pad, &FRENCH));
-        assert_eq!((s.images.len(), s.discs.len()), (0, 2));
+        let s = sheet(false, |s| hint(s, SCREEN, Shown::Pad, 0.0, &FRENCH));
+        assert_eq!((s.images.len(), s.discs.len()), (0, 3));
         assert_eq!((s.words("TRAJET"), s.words("Y")), (5, 1));
-        let s = sheet(false, |s| hint(s, SCREEN, Shown::Keys, &FRENCH));
+        let s = sheet(false, |s| hint(s, SCREEN, Shown::Keys, 0.0, &FRENCH));
         assert_eq!((s.rects.len(), s.words("T")), (1, 1));
     }
 
@@ -443,8 +461,11 @@ pub mod tests {
         assert_eq!((whole.1, done.1, mark.1), (SLIDER_BACK, PINK, PINK));
         assert!((done.0[2] / whole.0[2] - 0.25).abs() < 0.005);
         assert!(s.rects.iter().all(|r| r.0[0] > SCREEN[0] * 0.2 && r.0[0] + r.0[2] < SCREEN[0] * 0.8));
-        let xs: Vec<f32> = s.texts.iter().map(|t| t.0[0]).collect();
-        assert!(xs.iter().all(|&x| x > SCREEN[0] * 0.2 && x < SCREEN[0] * 0.8), "{xs:?}");
+        // The hints: from the lowest, in the place of the one of the hidden track, right over the game's five lines.
+        let y = |word: &str| s.texts.iter().filter(|t| t.1 == word).map(|t| t.0[1]).fold(0.0, f32::max);
+        assert!(y("PAUSE") > y("ACCELERER") && y("ACCELERER") > y("RALENTIR"));
+        assert!((y("PAUSE") - y("ACCELERER") - 52.0).abs() < 0.01 && y("PAUSE") + 30.0 < SCREEN[1] - 43.0 - 4.0 * 52.0 - 20.0);
+        assert!(s.texts.iter().all(|t| t.0[0] > SCREEN[0] * 0.8), "{:?}", s.texts);
     }
 
     #[test]
@@ -465,13 +486,13 @@ pub mod tests {
         p.at = 10.0;
         p.playing = false;
         let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::Keys, &TWO, &FRENCH));
-        assert!(s.words("PAUSE") == 0 && s.words("LIRE") == 5 && s.words("MASQUER") == 5);
+        assert!(s.words("PAUSE") == 0 && s.words("LIRE") == 5 && s.words("MASQUER") == 0 && s.rings.len() == 1);
         p.at = 40.0;
         let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::Keys, &TWO, &FRENCH));
-        assert!(s.words("MASQUER") == 5 && s.words("LIRE") == 5);
+        assert!(s.words("MASQUER") == 0 && s.words("LIRE") == 5);
         p.done = true;
         let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::Keys, &TWO, &FRENCH));
-        assert!(s.words("MASQUER") == 5 && s.words("LIRE") == 0 && s.words("T") == 1 && s.rings.is_empty());
+        assert!(s.words("MASQUER") == 5 && s.words("LIRE") == 0 && s.words("T") == 1 && s.rings.len() == 1);
         // The mark stays inside the track at both ends.
         for at in [0.0, 40.0] {
             p.at = at;
@@ -487,20 +508,25 @@ pub mod tests {
         p.at = 10.0;
         let draw = |p: &Player, held: Held| sheet(true, |s| bar(s, SCREEN, p, Shown::Pad, &held, &ENGLISH));
         let s = draw(&p, TWO);
-        assert_eq!((s.rings.len(), s.lines.len()), (4, 0), "slower and faster, each a dark edge and a line");
+        assert_eq!((s.rings.len(), s.discs.len(), s.lines.len()), (2, 5, 0), "slower and faster, each a line on dark; three buttons, each a dark edge");
         // The circles do not touch the words or the other buttons.
         let buttons: Vec<[f32; 4]> = s.images.iter().filter(|i| i.1[1] == 500.0).map(|i| i.0).collect();
         assert_eq!(buttons.len(), 3);
         for ring in &s.rings {
-            let reach = ring.1 + (RING / 2.0 + 1.2) * SCREEN[1] / 1080.0;
-            let (left, right) = (ring.0[0] - reach, ring.0[0] + reach);
-            let clear = |x: f32, w: f32| x + w <= left || x >= right;
-            assert_eq!(buttons.iter().filter(|b| !clear(b[0], b[2])).count(), 1, "its own button");
-            assert!(s.images.iter().filter(|i| i.1[1] == 0.0).all(|i| clear(i.0[0] + 2.0, i.0[2] - 4.0)));
+            let reach = ring.1 + (RING / 2.0 + 1.2) * U;
+            let clear = |[x, y, w, h]: [f32; 4]| {
+                x + w <= ring.0[0] - reach || x >= ring.0[0] + reach || y + h <= ring.0[1] - reach || y >= ring.0[1] + reach
+            };
+            let own: Vec<_> = buttons.iter().filter(|b| !clear(**b)).collect();
+            let [[x, y, w, h]] = own[..] else { panic!("its own button only: {own:?}") };
+            assert!((x + w / 2.0 - ring.0[0]).abs() < 0.001 && (y + h / 2.0 - ring.0[1]).abs() < 0.001, "the same middle");
+            assert!(s.discs.iter().any(|d| d.0 == ring.0));
+            assert!(ring.0[0] + reach < SCREEN[0]);
+            assert!(s.images.iter().filter(|i| i.1[1] == 0.0).all(|i| clear([i.0[0] + 2.0, i.0[1], i.0[2] - 4.0, i.0[3]])));
         }
         // Half way: from the top to the bottom, by the right.
         let s = draw(&p, Held { main: 0.5, ..TWO });
-        let (first, last, centre) = (s.lines[0], *s.lines.last().unwrap(), s.rings[3].0);
+        let (first, last, centre) = (s.lines[0], *s.lines.last().unwrap(), s.rings[0].0);
         assert_eq!(s.lines.len(), 20);
         assert!((first.0[0] - centre[0]).abs() < 0.01 && first.0[1] < centre[1] && first.1[0] > centre[0]);
         assert!((last.1[0] - centre[0]).abs() < 0.01 && last.1[1] > centre[1]);
@@ -509,7 +535,7 @@ pub mod tests {
         assert_eq!(draw(&p, Held { second: 0.1, ..TWO }).lines.len(), 40);
         // Without the second button, one for both ways.
         let s = sheet(false, |s| bar(s, SCREEN, &p, Shown::Pad, &Held { two: false, ..TWO }, &FRENCH));
-        assert_eq!((s.words("VITESSE"), s.words("RALENTIR"), s.words("X"), s.rings.len()), (5, 0, 0, 2));
+        assert_eq!((s.words("VITESSE"), s.words("RALENTIR"), s.words("X"), s.rings.len()), (5, 0, 0, 1));
     }
 
     #[test]

@@ -9,4 +9,17 @@
     <choice value="1.5" label="1.5x" />
     <choice value="2" label="2x" />
   </row>
+  <row label="Route shown" help="Shows and replays only the last part of your route. The hours are hours of play. Nothing is deleted. Applies at once, no restart needed. Retrace mod."
+       mode="restart" file="ReglagesMods.ini" key="trajet_periode" kind="choice" default="tout">
+    <choice value="tout" label="Everything" />
+    <choice value="session" label="This session" />
+    <choice value="1" label="Last hour" />
+    <choice value="2" label="Last 2 hours" />
+    <choice value="3" label="Last 3 hours" />
+    <choice value="5" label="Last 5 hours" />
+    <choice value="10" label="Last 10 hours" />
+    <choice value="20" label="Last 20 hours" />
+    <choice value="50" label="Last 50 hours" />
+    <choice value="100" label="Last 100 hours" />
+  </row>
 </section>

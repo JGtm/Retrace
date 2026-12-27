@@ -1,6 +1,6 @@
 <!-- A coller dans l'onglet Mods de NativeSettings.xml, entre deux sections. -->
 <section label="Retrace">
-  <row label="Épaisseur du trajet" help="Rend plus fin ou plus épais le trait de ton trajet sur la carte. Compte tout de suite, sans relancer le jeu. Mod Retrace."
+  <row label="Épaisseur du trajet" help="Rend plus fin ou plus épais le trait du trajet sur la carte. Compte tout de suite, sans relancer le jeu. Mod Retrace."
        mode="restart" file="ReglagesMods.ini" key="trajet_epaisseur" kind="slider" default="1">
     <choice value="0.5" label="0,5x" />
     <choice value="0.75" label="0,75x" />
@@ -8,5 +8,18 @@
     <choice value="1.25" label="1,25x" />
     <choice value="1.5" label="1,5x" />
     <choice value="2" label="2x" />
+  </row>
+  <row label="Période affichée" help="Montre et relit seulement la fin du trajet. Les heures sont des heures de jeu. Rien n'est effacé. Compte tout de suite, sans relancer le jeu. Mod Retrace."
+       mode="restart" file="ReglagesMods.ini" key="trajet_periode" kind="choice" default="tout">
+    <choice value="tout" label="Tout" />
+    <choice value="session" label="Session en cours" />
+    <choice value="1" label="Dernière heure" />
+    <choice value="2" label="2 dernières heures" />
+    <choice value="3" label="3 dernières heures" />
+    <choice value="5" label="5 dernières heures" />
+    <choice value="10" label="10 dernières heures" />
+    <choice value="20" label="20 dernières heures" />
+    <choice value="50" label="50 dernières heures" />
+    <choice value="100" label="100 dernières heures" />
   </row>
 </section>
