@@ -83,6 +83,8 @@ const COUNTERS: [u32; 3] = [0x5A13_AC35, 0x6F7F_6305, 0x88B7_A27F];
 const PROLOGUE: u32 = 0x6213_1F35;
 /// Its answer when the game is in French (seen in game on 21/12/2026).
 const LANGUAGE_FRENCH: u32 = 0xAA17_6149;
+/// The game stood still for this long, in milliseconds: it was loading.
+const STILL: u64 = 1_500;
 /// The player's position is read this often, in seconds.
 const READ_EVERY: f64 = 0.25;
 
@@ -190,6 +192,8 @@ static ATLAS_TRIES: AtomicU32 = AtomicU32::new(2400);
 static FONT_DRAWN: AtomicU8 = AtomicU8::new(0);
 /// The recorder was found, see `find_recorder`.
 static RECORDER: AtomicBool = AtomicBool::new(false);
+/// When VISE last called, in milliseconds since START.
+static CALLED: AtomicU64 = AtomicU64::new(0);
 static STORIES: LazyLock<Mutex<Stories>> = LazyLock::new(Mutex::default);
 /// The answer to the recorder, see `retrace_story`.
 static STORY: AtomicU64 = AtomicU64::new(DECIDING);
@@ -587,6 +591,12 @@ pub extern "C" fn retrace_story() -> u64 {
     STORY.load(Ordering::Acquire)
 }
 
+/// A loading screen: another story may come after it.
+fn not_playing() {
+    lock(&STORIES).away();
+    STORY.store(DECIDING, Ordering::Release);
+}
+
 /// Whether the prologue is over, from the game's own counters.
 fn begun() -> bool {
     COUNTERS.iter().any(|&counter| {
@@ -633,6 +643,10 @@ fn follow_story() {
 
 unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
     guarded(|| {
+        let now = START.elapsed().as_millis() as u64;
+        if now.saturating_sub(CALLED.swap(now, Ordering::Relaxed)) > STILL {
+            not_playing();
+        }
         let mut since = lock(&SINCE_READ);
         *since += dt;
         if *since < READ_EVERY {
@@ -649,8 +663,9 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
                 FRENCH.store(answer[0] as u32 == LANGUAGE_FRENCH, Ordering::Relaxed);
             }
         } else {
-            lock(&STORIES).away();
-            STORY.store(DECIDING, Ordering::Release);
+            not_playing();
+            // Asked before a save is loaded, VISE reads our mark along with it.
+            let _ = jeu::saved();
         }
     });
 }

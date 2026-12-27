@@ -84,12 +84,8 @@ pub struct Stories {
     generation: Option<u64>,
     /// When the player came in the game, after the last loading screen.
     entered: Option<f64>,
-    /// There was a loading screen since the last load taken into account.
-    loaded: bool,
     /// When a load without a loading screen was seen.
     read: Option<f64>,
-    /// The save has no mark, and it is not yet known whose it is.
-    unmarked: bool,
     /// The save's mark is unknown: nothing is written in its place.
     unknown: bool,
     settled: bool,
@@ -105,9 +101,7 @@ impl Default for Stories {
             mark: Mark::default(),
             generation: None,
             entered: None,
-            loaded: true,
             read: None,
-            unmarked: false,
             unknown: false,
             settled: false,
             first: true,
@@ -134,32 +128,43 @@ impl Stories {
 
     /// A loading screen: what comes next may be another story.
     pub fn away(&mut self) {
-        (self.entered, self.loaded, self.settled) = (None, true, false);
+        (self.entered, self.read, self.settled) = (None, None, false);
     }
 
     /// The player is in the game. `used`: story 0 has a track already.
     /// `number` gives a number for a new story.
     pub fn look(&mut self, now: f64, look: Look, used: impl Fn() -> bool, number: impl Fn() -> u32) -> Step {
+        // The first look after a loading screen: a save read since the last
+        // one was loaded by it. Read later, it is not in the game yet.
+        let arrived = self.entered.is_none();
         let entered = *self.entered.get_or_insert(now);
+        let mut waiting = false;
         let was = self.mark.story;
         let mut line = None;
         if self.generation != Some(look.generation) {
-            if self.loaded {
-                self.unmarked = look.saved == Saved::Nothing && look.generation != 0;
-                if let Saved::Mark(mark) = look.saved {
-                    self.mark = mark;
+            if arrived {
+                match look.saved {
+                    Saved::Mark(mark) => self.mark = mark,
+                    // Made before this version: of the first story.
+                    Saved::Nothing if look.generation != 0 => self.mark = Mark::default(),
+                    _ => {}
                 }
                 self.before = None;
-            } else if now - *self.read.get_or_insert(now) < PATIENCE {
-                // The world may still be the one before: so is the story.
-                return Step::default();
             } else {
-                line = Some("sauvegarde lue sans etre chargee".to_owned());
+                // The world is still the one before, and so is the story.
+                waiting = now - *self.read.get_or_insert(now) < PATIENCE;
+                if !waiting {
+                    line = Some("sauvegarde lue sans etre chargee".to_owned());
+                }
             }
-            self.generation = Some(look.generation);
-            self.unknown = look.saved == Saved::Unknown;
+            if !waiting {
+                self.generation = Some(look.generation);
+                self.unknown = look.saved == Saved::Unknown;
+            }
         }
-        self.read = None;
+        if !waiting {
+            self.read = None;
+        }
         if self.settled {
             if look.begun && !self.mark.begun {
                 if let Some((mark, _)) = self.before.take().filter(|b| now < b.1) {
@@ -169,9 +174,6 @@ impl Stories {
                 self.mark.begun = true;
             }
         } else if look.begun {
-            if self.unmarked {
-                self.mark.story = 0;
-            }
             self.mark.begun = true;
             self.settle();
         } else if now - entered >= DOUBT {
@@ -184,12 +186,12 @@ impl Stories {
             }
             self.settle();
         }
-        let write = self.settled && !self.unknown && now - entered >= CALM && look.saved != Saved::Mark(self.mark);
+        let write = self.settled && !waiting && !self.unknown && now - entered >= CALM && look.saved != Saved::Mark(self.mark);
         Step { write: write.then_some(self.mark), moved: self.mark.story != was, line }
     }
 
     fn settle(&mut self) {
-        (self.settled, self.loaded, self.first, self.unmarked) = (true, false, false, false);
+        (self.settled, self.first) = (true, false);
     }
 }
 
@@ -369,6 +371,14 @@ mod tests {
         let mut w = w.restart();
         w.load("b");
         assert_eq!((w.play(20.0), w.lines.len()), (Some(0), 0));
+        // Without starting the game again, from a story well begun or not.
+        for before in ["done", "a"] {
+            let mut w = World::new().with("done", mark(9, true), true).with("a", mark(7, false), false).with("b", Saved::Nothing, false);
+            w.load(before);
+            w.play(60.0);
+            w.load("b");
+            assert_eq!((w.play(20.0), w.lines.len()), (Some(0), 0), "from {before}");
+        }
     }
 
     #[test]
@@ -434,7 +444,7 @@ mod tests {
         w.play(5.0);
         (w.generation, w.payload) = (w.generation + 1, Saved::Nothing); // VISE's save_reset
         assert_eq!(w.play(20.0), Some(100));
-        (w.generation, w.payload) = (w.generation + 1, Saved::Nothing);
+        assert_eq!((w.play(40.0), w.payload), (Some(100), mark(100, false)));
         w.screen();
         assert_eq!((w.play(40.0), w.payload), (Some(100), mark(100, false)));
     }

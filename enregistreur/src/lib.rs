@@ -61,6 +61,8 @@ const ASK_EVERY: u64 = 250;
 const ARRIVAL: u64 = 500;
 /// Nor while the map does not know which story it is, but for this long at most.
 const DECIDED_WITHIN: u64 = 60_000;
+/// The game stood still for this long, in ms: it was loading.
+const STILL: u64 = 1_500;
 /// A line in ViceHook.log this often, in ms.
 const REPORT_EVERY: u64 = 60_000;
 /// A vehicle off the ground and this high is flying, in metres.
@@ -170,6 +172,10 @@ struct Mod {
     /// Since when the points are kept back: they may be of another story.
     held: Option<u64>,
     next_ask: u64,
+    /// The time of the tick before.
+    ticked: u64,
+    /// Points of the story before, which its file did not take yet.
+    late: Option<(TrackFile, Vec<u8>)>,
     dots: Option<MapDots>,
     ped: Option<Entity>,
     dead: bool,
@@ -235,6 +241,10 @@ impl Script for Mod {
         {
             self.configure(Config::read(&self.reglages));
         }
+        if now - std::mem::replace(&mut self.ticked, now) > STILL {
+            self.recorder.cut();
+            self.hold(now);
+        }
         if now >= self.next_read {
             self.next_read = now + READ_EVERY;
             self.read(now);
@@ -270,8 +280,11 @@ impl Script for Mod {
         if let Some(mut dots) = self.dots.take() {
             dots.remove();
         }
-        self.recorder.flush();
-        self.write();
+        // Held back, they may be of another story: not in this file.
+        if self.held.is_none() {
+            self.recorder.flush();
+            self.write();
+        }
         true
     }
 }
@@ -289,6 +302,8 @@ impl Mod {
             ask,
             held: None,
             next_ask: 0,
+            ticked: 0,
+            late: None,
             dots: None,
             ped: None,
             dead: false,
@@ -379,15 +394,19 @@ impl Mod {
 
     fn change_story(&mut self, story: u32) {
         self.story = story;
-        if !self.unwritten.is_empty() {
-            log("points de l'histoire precedente perdus : son fichier n'a pas pu etre ecrit");
-            self.unwritten.clear();
-        }
         self.write_failed = false;
         // The first point there is not linked to the last one here.
         self.encoder.lose();
         if let Some(file) = &mut self.file {
-            *file = TrackFile::new(file.path().with_file_name(track_name(story)));
+            let next = TrackFile::new(file.path().with_file_name(track_name(story)));
+            let before = std::mem::replace(file, next);
+            if !self.unwritten.is_empty() {
+                self.late = Some((before, std::mem::take(&mut self.unwritten)));
+            }
+        }
+        if let Some(mut old) = self.dots.take() {
+            old.remove();
+            self.dots = Some(MapDots::new(&self.cfg));
         }
         log(&format!("histoire {story:08x}, trajet {}", track_name(story)));
     }
@@ -452,6 +471,9 @@ impl Mod {
     /// Writes the points kept since the last time, and those a failed
     /// write left.
     fn write(&mut self) {
+        if self.late.as_mut().is_some_and(|(file, points)| file.append(points).is_ok()) {
+            self.late = None;
+        }
         for p in self.recorder.take() {
             if self.unwritten.len() >= UNWRITTEN_MAX {
                 // Too many to keep: the track will show a break here.
@@ -669,6 +691,39 @@ mod tests {
         d.drive(900.0, 300);
         assert!(d.track(0).contains(&(902.0, track::BREAK)));
         assert_eq!(std::fs::read_dir(&d.dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn points_a_file_did_not_take_reach_it_after_the_story_changed() {
+        ANSWER.set(Some(0));
+        let mut d = Drive::new("retard");
+        d.drive(0.0, 1_000);
+        let kept = d.track(0);
+        // Another program has it open.
+        let path = d.dir.join(track_name(0));
+        let busy = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 1).open(&path).unwrap();
+        d.drive(d.x, 2_000);
+        d.screen();
+        ANSWER.set(Some(0x64));
+        d.drive(900.0, 1_000);
+        assert_eq!((d.track(0), d.track(0x64)[0]), (kept.clone(), (902.0, track::BREAK)));
+        drop(busy);
+        d.drive(d.x, 11_000);
+        assert_eq!(d.track(0)[..kept.len()], kept);
+        assert_eq!(d.track(0).last(), Some(&(120.0, 0)));
+    }
+
+    #[test]
+    fn an_error_while_the_story_is_not_known_mixes_nothing() {
+        ANSWER.set(Some(0));
+        let mut d = Drive::new("erreur");
+        d.drive(0.0, 1_000);
+        ANSWER.set(Some(DECIDING));
+        d.screen();
+        let old = d.track(0);
+        d.drive(5_000.0, 5_000);
+        assert!(d.state.stop());
+        assert_eq!(d.track(0), old);
     }
 
     #[test]
