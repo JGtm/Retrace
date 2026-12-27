@@ -70,6 +70,17 @@ file to start again from nothing. To see only what you did lately and keep the r
 
 If something goes wrong, look for `[Retrace]` in `mods\ViceHook.log` and `[RetraceMap]` in `vise.log`. The logs are in French.
 
+### Linux
+
+This is for the Windows version of the game under Proton or Wine. **It has not been tried in the game on Linux yet**: reports are welcome.
+
+- Install as above. VISE also needs `xinput1_4=n,b` in `WINEDLLOVERRIDES`: see its Linux guide.
+- Under Proton, VISE does not always draw. When it has not drawn anything for 10 seconds, Retrace draws with Vulkan by itself.
+  The words are then in a plain font.
+- `vise.log` says so: look for `[RetraceMap]` and `Vulkan`. Please send these lines with a report.
+- `RETRACE_VULKAN=0` in the environment turns this off, if the game crashes or flickers.
+- The native Linux version of VISE (`LD_PRELOAD`) is not supported.
+
 ## Settings
 
 Optional. The width of the line and the part of the route shown can be changed in the game with Native Settings 0.2.2 or
@@ -118,6 +129,8 @@ French: the mod was first called Trajet. If there is a `ReglagesMods.ini` in bot
 - **Crossings.** All the dark edges are drawn under all the lines, and the see-through part is drawn once at each place.
   Above 20,000 shapes in a frame the edge is left out, to keep the game smooth.
 - **Placed on the map.** Each point is drawn at its real altitude. The view of the map is read from the game's memory.
+- **Vulkan, on Linux.** Proton turns the game's Direct3D 12 into Vulkan. Retrace takes the image just before it is shown
+  (`carte/src/vulkan`). A test plays the part of the game and checks the pixels. On Windows nothing of this is used.
 - **File format.** Described at the top of `enregistreur/src/track.rs`: a 32-byte header, then 23 bytes per point.
 
 ## Build

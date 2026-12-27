@@ -75,6 +75,9 @@ fn vise_loads_it_runs_it_and_unloads_it() {
     table[19] = add_hud as *const () as usize;
     table[20] = remove as *const () as usize;
     let table = std::hint::black_box(table);
+    // As in the game, where it is there before the mods.
+    let vulkan = std::env::var("RETRACE_TEST_VULKAN_LOADED").is_ok_and(|v| v == "1")
+        && !unsafe { LoadLibraryW("vulkan-1.dll\0".encode_utf16().collect::<Vec<_>>().as_ptr()) }.is_null();
     unsafe {
         let module = LoadLibraryW(wide.as_ptr());
         assert!(!module.is_null(), "not loaded: {}", dll.display());
@@ -117,6 +120,24 @@ fn vise_loads_it_runs_it_and_unloads_it() {
     }
     assert_eq!(*REMOVED.lock().unwrap(), [9, 7]);
     let logs = LOGS.lock().unwrap();
-    assert_eq!(logs.len(), 2, "{logs:?}");
-    assert!(logs[0].contains("demarree") && logs[1].contains("version du jeu inconnue"));
+    let mut expected = vec!["demarree", "version du jeu inconnue"];
+    if std::env::var("RETRACE_VULKAN").is_ok_and(|v| v == "1") {
+        expected.insert(1, if vulkan { "VISE ne dessine pas : le trajet est dessine avec Vulkan" } else { "Vulkan non plus : absent" });
+    }
+    assert_eq!(logs.len(), expected.len(), "{logs:?}");
+    assert!(logs.iter().zip(expected).all(|(line, part)| line.contains(part)), "{logs:?}");
+}
+
+/// The same, asked to draw without VISE: on Windows it does so only then.
+#[test]
+fn asked_to_it_takes_over_with_vulkan() {
+    for (value, loaded) in [("1", "1"), ("1", "0"), ("0", "1")] {
+        let done = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "vise_loads_it_runs_it_and_unloads_it"])
+            .env("RETRACE_VULKAN", value)
+            .env("RETRACE_TEST_VULKAN_LOADED", loaded)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{value} {loaded}: {}", String::from_utf8_lossy(&done.stdout));
+    }
 }

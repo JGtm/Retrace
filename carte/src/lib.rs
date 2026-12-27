@@ -32,6 +32,7 @@ pub mod lecture;
 pub mod retenue;
 pub mod vehicules;
 pub mod voile;
+pub mod vulkan;
 /// The file format, shared with the recorder. Not taken from the `retrace`
 /// crate: that one brings a DllMain of its own, for ViceHook.
 #[path = "../../enregistreur/src/track.rs"]
@@ -46,7 +47,7 @@ use dessin::{Canvas, Colour};
 use jeu::{Answer, Painter};
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 use track::Who;
@@ -180,6 +181,12 @@ static ATLAS_TRIES: AtomicU32 = AtomicU32::new(2400);
 static FONT_DRAWN: AtomicU8 = AtomicU8::new(0);
 /// The recorder was found, see `find_recorder`.
 static RECORDER: AtomicBool = AtomicBool::new(false);
+/// When VISE last asked to draw, in milliseconds since START. 0: never.
+static HUD_ASKED: AtomicU64 = AtomicU64::new(0);
+/// When the game was first seen being played, in the same way.
+static PLAYED: AtomicU64 = AtomicU64::new(0);
+/// Drawing without VISE was tried, or is not wanted.
+static VULKAN_TRIED: AtomicBool = AtomicBool::new(false);
 /// Where the game is in memory was logged.
 static PLACE_SAID: AtomicBool = AtomicBool::new(false);
 /// The mods folder is beside the game's program, like VISE's plugins folder.
@@ -390,7 +397,7 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const DrawApi) {
         if (api.size as usize) < size_of::<DrawApi>() || !(api.width > 1.0 && api.height > 1.0) {
             return;
         }
-        let before = Instant::now();
+        HUD_ASKED.store(milliseconds(), Ordering::Relaxed);
         // A dot nobody sees says whether VISE has the picture ready to draw.
         let font = ATLAS.get().map(|atlas| &**atlas).zip(Painter::new());
         let font = font.filter(|(atlas, painter)| painter.draw(atlas, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], [0.0; 4]));
@@ -398,42 +405,96 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const DrawApi) {
             let which = if font.is_some() { "celle du jeu" } else { "celle de VISE, qui refuse les lettres du jeu" };
             log(LOG_INFO, &format!("police dessinee : {which}"));
         }
-        let mut overlay = Overlay { api, font };
-        let mut display = lock(&DISPLAY);
-        display.french = FRENCH.load(Ordering::Relaxed);
-        let now = START.elapsed().as_secs_f64();
-        let line = display.frame(&Own, now, [api.width, api.height], &mut overlay, &|| buttons(now), |f| f(&lock(&TAIL)));
-        let place = display.game();
-        // A pad only the game can read keeps its buttons: here they would do nothing.
-        let ours = display.map_open() && lock(&PAD).0.is_some();
-        if let Some(base) = place.filter(|_| ours) {
-            retenue::prepare(&Own, base);
-        }
-        retenue::keep(display.keeps().map(|kept| kept && ours));
-        if display.for_the_game() && ours {
-            retenue::tap();
-            log(LOG_INFO, "appui court sur Y : rendu au jeu");
-        }
-        display.took(before.elapsed().as_secs_f64());
-        drop(display);
-        if let Some(base) = place
-            && !PLACE_SAID.swap(true, Ordering::Relaxed)
-        {
-            log(LOG_INFO, &format!("jeu trouve en {base:#x}"));
-        }
-        match retenue::news() {
-            Some(Ok(())) => log(LOG_INFO, "touches : X reserve a la lecture quand elle tourne, Y maintenu reserve au trajet"),
-            Some(Err(why)) => log(LOG_INFO, &format!("touches : laissees au jeu ({why:?}), Y seul")),
-            None => {}
-        }
-        if let Some(line) = line {
-            log(LOG_INFO, &line);
-            if line.starts_with("carte fermee") {
-                let (read, lifted) = retenue::counts();
-                log(LOG_INFO, &format!("manette lue {read} fois par le jeu, dont {lifted} avec X ou Y cache"));
-            }
-        }
+        frame([api.width, api.height], &mut Overlay { api, font });
     });
+}
+
+/// Draws one frame, asked for by VISE or, without it, by `vulkan`.
+fn frame(screen: [f32; 2], canvas: &mut dyn Canvas) {
+    let before = Instant::now();
+    let mut display = lock(&DISPLAY);
+    display.french = FRENCH.load(Ordering::Relaxed);
+    let now = START.elapsed().as_secs_f64();
+    let line = display.frame(&Own, now, screen, canvas, &|| buttons(now), |f| f(&lock(&TAIL)));
+    let place = display.game();
+    // A pad only the game can read keeps its buttons: here they would do nothing.
+    let ours = display.map_open() && lock(&PAD).0.is_some();
+    if let Some(base) = place.filter(|_| ours) {
+        retenue::prepare(&Own, base);
+    }
+    retenue::keep(display.keeps().map(|kept| kept && ours));
+    if display.for_the_game() && ours {
+        retenue::tap();
+        log(LOG_INFO, "appui court sur Y : rendu au jeu");
+    }
+    display.took(before.elapsed().as_secs_f64());
+    drop(display);
+    if let Some(base) = place
+        && !PLACE_SAID.swap(true, Ordering::Relaxed)
+    {
+        log(LOG_INFO, &format!("jeu trouve en {base:#x}"));
+    }
+    match retenue::news() {
+        Some(Ok(())) => log(LOG_INFO, "touches : X reserve a la lecture quand elle tourne, Y maintenu reserve au trajet"),
+        Some(Err(why)) => log(LOG_INFO, &format!("touches : laissees au jeu ({why:?}), Y seul")),
+        None => {}
+    }
+    if let Some(line) = line {
+        log(LOG_INFO, &line);
+        if line.starts_with("carte fermee") {
+            let (read, lifted) = retenue::counts();
+            log(LOG_INFO, &format!("manette lue {read} fois par le jeu, dont {lifted} avec X ou Y cache"));
+        }
+    }
+}
+
+/// Since START, and never 0.
+fn milliseconds() -> u64 {
+    START.elapsed().as_millis() as u64 + 1
+}
+
+/// VISE has not asked to draw for this long, in milliseconds.
+fn silent(since: u64, long: u64) -> bool {
+    milliseconds().saturating_sub(since.max(HUD_ASKED.load(Ordering::Relaxed))) >= long
+}
+
+/// Once the game is played and VISE does not draw, on Linux: draws without it.
+/// RETRACE_VULKAN=0 never does, RETRACE_VULKAN=1 does without waiting, on any system.
+fn draw_without_vise() {
+    const LONG: u64 = 10_000;
+    if VULKAN_TRIED.load(Ordering::Relaxed) {
+        return;
+    }
+    let since = match PLAYED.load(Ordering::Relaxed) {
+        0 => {
+            let now = milliseconds();
+            PLAYED.store(now, Ordering::Relaxed);
+            now
+        }
+        since => since,
+    };
+    let asked = std::env::var("RETRACE_VULKAN").unwrap_or_default();
+    let (allowed, wait) = match asked.trim() {
+        "0" => (false, 0),
+        "1" => (true, 0),
+        _ => (vulkan::on_linux(), LONG),
+    };
+    if !allowed {
+        VULKAN_TRIED.store(true, Ordering::Relaxed);
+    } else if silent(since, wait) {
+        VULKAN_TRIED.store(true, Ordering::Relaxed);
+        let owner = vulkan::Owner {
+            // One second: VISE is back as soon as it asks again.
+            wanted: || HOST.load(Ordering::Acquire) != 0 && !STOPPED.load(Ordering::Relaxed) && silent(0, 1_000),
+            draw: frame,
+            log: |text| log(LOG_INFO, text),
+            guarded: |f| guarded(f),
+        };
+        log(LOG_INFO, &match vulkan::install(owner) {
+            Ok(()) => "VISE ne dessine pas : le trajet est dessine avec Vulkan".to_owned(),
+            Err(why) => format!("VISE ne dessine pas, et Vulkan non plus : {why}"),
+        });
+    }
 }
 
 /// Calls a function of the game. None when VISE refuses.
@@ -513,6 +574,7 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
             lock(&TAIL).push(at, START.elapsed().as_millis() as u64, who, riding);
             ask_atlas();
             find_recorder();
+            draw_without_vise();
             if let Some(answer) = native(GET_CURRENT_LANGUAGE, &[]) {
                 FRENCH.store(answer[0] as u32 == LANGUAGE_FRENCH, Ordering::Relaxed);
             }

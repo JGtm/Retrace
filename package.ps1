@@ -3,8 +3,14 @@ $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 if ((Get-Content 'carte\Cargo.toml' -Raw) -notmatch '(?m)^version = "(\d+\.\d+\.\d+)"') { throw 'Version not found' }
 $name = "Retrace-$($Matches[1])"
+# Without this, the libraries' error messages hold the name of the Windows account.
+$env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=."
 cargo build --release --locked
 if ($LASTEXITCODE) { throw 'Build failed' }
+foreach ($dll in 'retrace.dll', 'RetraceMap.dll') {
+  $bytes = [IO.File]::ReadAllBytes("$PSScriptRoot\target\release\$dll")
+  if ([Text.Encoding]::ASCII.GetString($bytes).Contains($env:USERNAME)) { throw "The account name is in $dll" }
+}
 $dir = "release\$name"
 if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
 New-Item -ItemType Directory -Force "$dir\mods", "$dir\plugins", "$dir\optional" | Out-Null

@@ -55,7 +55,12 @@ const RING_REST: f32 = 0.75;
 const RING_STEPS: f32 = 40.0;
 /// The speed while it changes: its height, and its bottom from that of the screen.
 const SPEED_CAP: f32 = 30.0;
+/// The part of a button its letter takes.
+const LETTER: f32 = 0.45;
 const SPEED: f32 = SLIDER + 24.0;
+
+/// The heights of all that is written.
+pub const CAPS: [f32; 3] = [BUTTON * LETTER, CAP, SPEED_CAP];
 
 /// Places are left, top, width, height in the picture's pixels.
 #[derive(Clone, Copy, Debug)]
@@ -235,7 +240,7 @@ impl Pen<'_> {
         } else {
             self.canvas.rect(place, WORD, 5.0 * u);
         }
-        let cap = side * 0.45;
+        let cap = side * LETTER;
         let left = x + (side - self.width(letter, cap)) / 2.0;
         self.word(letter, [left, y - cap / 2.0], cap, INK);
     }
@@ -306,8 +311,12 @@ fn times(speed: f64, words: &Words) -> String {
 }
 
 fn pen(canvas: &mut dyn Canvas, screen: [f32; 2]) -> Pen<'_> {
-    // As the game's own: no bigger on a screen that is only higher.
-    Pen { canvas, u: (screen[0] / 1920.0).min(screen[1] / 1080.0) }
+    Pen { canvas, u: unit(screen) }
+}
+
+/// Pixels for one unit of the sizes above. As the game's own: no bigger on a screen that is only higher.
+pub fn unit(screen: [f32; 2]) -> f32 {
+    (screen[0] / 1920.0).min(screen[1] / 1080.0)
 }
 
 /// What the button does while the track is hidden. `held` is how far it is.
