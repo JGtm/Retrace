@@ -1,7 +1,7 @@
 # Retrace : l'enregistreur (mod ViceHook) et la carte (extension VISE).
 [workspace]
 resolver = "3"
-members = ["commun", "enregistreur", "carte", "verif/faux-vicehook", "verif/verif-chargement", "verif/mod-en-erreur"]
+members = ["commun", "enregistreur", "carte", "verif/faux-vicehook", "verif/faux-vise-core", "verif/verif-chargement", "verif/mod-en-erreur"]
 
 [workspace.package]
 edition = "2024"

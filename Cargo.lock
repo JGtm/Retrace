@@ -14,6 +14,10 @@ name = "faux-vicehook"
 version = "0.1.0"
 
 [[package]]
+name = "faux-vise-core"
+version = "0.1.0"
+
+[[package]]
 name = "iced-x86"
 version = "1.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -37,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "retrace"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "commun",
  "windows-sys",
@@ -45,9 +49,10 @@ dependencies = [
 
 [[package]]
 name = "retrace-carte"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "commun",
+ "faux-vise-core",
  "iced-x86",
 ]
 

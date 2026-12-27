@@ -26,6 +26,7 @@ pub mod affichage;
 pub mod barre;
 pub mod cadrage;
 pub mod dessin;
+pub mod histoire;
 pub mod jeu;
 pub mod lecteur;
 pub mod lecture;
@@ -43,9 +44,12 @@ use affichage::{Display, Tail};
 use barre::{Atlas, Shown};
 use affichage::Input;
 use cadrage::Memory;
+use commun::histoire::DECIDING;
 use dessin::{Canvas, Colour};
+use histoire::{Look, Stories};
 use jeu::{Answer, Painter};
 use std::ffi::c_void;
+use std::hash::{BuildHasher, RandomState};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
@@ -72,6 +76,11 @@ const GET_ENTITY_COORDS: u64 = 0x6C660BB25792A0F9;
 const GET_PLAYER_CHARACTER_HASH: u64 = 0x6BB683FC651CCE47;
 const GET_CURRENT_LANGUAGE: u64 = 0x397CA033246E825A;
 const GET_VEHICLE_PED_IS_USING: u64 = 0xE5D157829F6B52FE; // [corroborated] as in the recorder
+const STAT_ID_GET_INT: u64 = 0x37FD10C1898043D5;
+/// The game's counters of a mission (tries, times finished, best medal), and
+/// the prologue. In every game seen so far the last one said 1.
+const COUNTERS: [u32; 3] = [0x5A13_AC35, 0x6F7F_6305, 0x88B7_A27F];
+const PROLOGUE: u32 = 0x6213_1F35;
 /// Its answer when the game is in French (seen in game on 21/12/2026).
 const LANGUAGE_FRENCH: u32 = 0xAA17_6149;
 /// The player's position is read this often, in seconds.
@@ -181,6 +190,11 @@ static ATLAS_TRIES: AtomicU32 = AtomicU32::new(2400);
 static FONT_DRAWN: AtomicU8 = AtomicU8::new(0);
 /// The recorder was found, see `find_recorder`.
 static RECORDER: AtomicBool = AtomicBool::new(false);
+static STORIES: LazyLock<Mutex<Stories>> = LazyLock::new(Mutex::default);
+/// The answer to the recorder, see `retrace_story`.
+static STORY: AtomicU64 = AtomicU64::new(DECIDING);
+/// The recorder asked: it keeps a file per story. An older one does not.
+static STORY_ASKED: AtomicBool = AtomicBool::new(false);
 /// When VISE last asked to draw, in milliseconds since START. 0: never.
 static HUD_ASKED: AtomicU64 = AtomicU64::new(0);
 /// When the game was first seen being played, in the same way.
@@ -562,6 +576,61 @@ fn find_recorder() {
     }
 }
 
+/// The recorder asks for the story being played: its number, or `DECIDING`.
+#[unsafe(no_mangle)]
+pub extern "C" fn retrace_story() -> u64 {
+    STORY_ASKED.store(true, Ordering::Relaxed);
+    if STOPPED.load(Ordering::Relaxed) {
+        // Nothing decides any more: what was being played last.
+        return lock(&STORIES).last().into();
+    }
+    STORY.load(Ordering::Acquire)
+}
+
+/// Whether the prologue is over, from the game's own counters.
+fn begun() -> bool {
+    COUNTERS.iter().any(|&counter| {
+        let key = [counter, 0, PROLOGUE];
+        let mut value = [0_i32; 2];
+        let answered = native(STAT_ID_GET_INT, &[&raw const key as u64, &raw mut value as u64]).is_some_and(|r| r[0] & 0xFF != 0);
+        answered && std::hint::black_box(value)[0] > 0
+    })
+}
+
+/// Looks at which story is being played, and shows its track from then on.
+fn follow_story() {
+    if !STORY_ASKED.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some((generation, saved)) = jeu::saved() else {
+        // This VISE keeps nothing in the saves: one track for all, as before.
+        STORY.store(0, Ordering::Release);
+        return;
+    };
+    let mut stories = lock(&STORIES);
+    let look = Look { generation, saved, begun: begun() };
+    let number = || (RandomState::new().hash_one(START.elapsed()) as u32).max(1);
+    let step = stories.look(START.elapsed().as_secs_f64(), look, || lock(&DISPLAY).first_used(), number);
+    if let Some(mark) = step.write
+        && jeu::keep(generation, mark)
+    {
+        log(LOG_INFO, &format!("histoire {:08x} notee pour les prochaines sauvegardes", mark.story));
+    }
+    if let Some(line) = step.line {
+        log(LOG_INFO, &format!("{line} (sauvegarde {generation}, {saved:?}, prologue fini : {})", look.begun));
+    }
+    if step.moved {
+        // Where the player was in the other story is not on this track.
+        lock(&TAIL).forget((stories.entered() * 1000.0) as u64);
+    }
+    let Some(story) = stories.story() else { return };
+    // The display first: it counts the points there before the recorder adds some.
+    if lock(&DISPLAY).story(story) {
+        log(LOG_INFO, &format!("histoire {story:08x}, trajet {}", commun::histoire::track_name(story)));
+    }
+    STORY.store(story.into(), Ordering::Release);
+}
+
 unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
     guarded(|| {
         let mut since = lock(&SINCE_READ);
@@ -574,10 +643,14 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
             lock(&TAIL).push(at, START.elapsed().as_millis() as u64, who, riding);
             ask_atlas();
             find_recorder();
+            follow_story();
             draw_without_vise();
             if let Some(answer) = native(GET_CURRENT_LANGUAGE, &[]) {
                 FRENCH.store(answer[0] as u32 == LANGUAGE_FRENCH, Ordering::Relaxed);
             }
+        } else {
+            lock(&STORIES).away();
+            STORY.store(DECIDING, Ordering::Release);
         }
     });
 }

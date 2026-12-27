@@ -1,6 +1,7 @@
 //! Retrace: records where the player goes, to draw the way travelled on a map.
 //!
-//! The track goes to mods\Retrace.trk (see `track`). A point is kept when the
+//! The track goes to mods\Retrace.trk (see `track`), or to a file of its own
+//! for each other story: the map says which one is played. A point is kept when the
 //! path bends, not when time passes (see `recorder`), so a fast car or a
 //! plane leaves a line as true as a walk.
 //!
@@ -17,6 +18,7 @@ pub mod crumbs;
 pub mod recorder;
 pub mod track;
 
+use commun::histoire::{self, DECIDING, track_name};
 use commun::reglages::Reglages;
 use commun::{Arg, Entity, Script, call, call_bool, call_entity, call_float, call_int, call_vec3, log, player_ped};
 use crumbs::Crumbs;
@@ -46,13 +48,19 @@ const REMOVE_BLIP: u64 = 0xB8555AB50D3C3625; // [corroborated]
 /// project's notes, docs/re-deep/blips-and-cash-1.0.2.1.md.
 const BLIP_STYLE_OBJECTIVE: u64 = 0x1857A152;
 
-const TRACK_FILE: &str = "Retrace.trk";
 /// The position is read this often, in ms.
 const READ_EVERY: u64 = 50;
 /// The way of moving is looked up this often, in ms.
 const MODE_EVERY: u64 = 250;
 /// The file is written this often, in ms, and at each break or death.
 const WRITE_EVERY: u64 = 10_000;
+/// The story being played is asked this often, in ms.
+const ASK_EVERY: u64 = 250;
+/// After a loading screen nothing is written for this long, in ms: the time
+/// for the map to see that screen too.
+const ARRIVAL: u64 = 500;
+/// Nor while the map does not know which story it is, but for this long at most.
+const DECIDED_WITHIN: u64 = 60_000;
 /// A line in ViceHook.log this often, in ms.
 const REPORT_EVERY: u64 = 60_000;
 /// A vehicle off the ground and this high is flying, in metres.
@@ -154,7 +162,14 @@ struct Mod {
     cfg: Config,
     recorder: Recorder,
     encoder: Encoder,
+    /// The track of the story being played.
     file: Option<TrackFile>,
+    story: u32,
+    /// Asks which story it is.
+    ask: fn() -> Option<u64>,
+    /// Since when the points are kept back: they may be of another story.
+    held: Option<u64>,
+    next_ask: u64,
     dots: Option<MapDots>,
     ped: Option<Entity>,
     dead: bool,
@@ -224,12 +239,16 @@ impl Script for Mod {
             self.next_read = now + READ_EVERY;
             self.read(now);
         }
+        if now >= self.next_ask {
+            self.next_ask = now + ASK_EVERY;
+            self.follow(now);
+        }
         if let (Some(dots), Some(last)) = (&mut self.dots, self.last)
             && self.ped.is_some()
         {
             dots.place(last.z);
         }
-        if now >= self.next_write {
+        if now >= self.next_write && self.held.is_none() {
             self.next_write = now + WRITE_EVERY;
             self.write();
         }
@@ -258,7 +277,7 @@ impl Script for Mod {
 }
 
 impl Mod {
-    fn new(file: Option<TrackFile>) -> Self {
+    fn new(file: Option<TrackFile>, ask: fn() -> Option<u64>) -> Self {
         let defaults = Reglages::default();
         Self {
             cfg: Config::read(&defaults),
@@ -266,6 +285,10 @@ impl Mod {
             recorder: Recorder::default(),
             encoder: Encoder::default(),
             file,
+            story: 0,
+            ask,
+            held: None,
+            next_ask: 0,
             dots: None,
             ped: None,
             dead: false,
@@ -310,6 +333,65 @@ impl Mod {
         }
     }
 
+    /// What was recorded up to now is of the story played up to now; what
+    /// comes next waits.
+    fn hold(&mut self, now: u64) {
+        if self.held.is_none() {
+            self.write();
+        }
+        self.held = Some(now);
+    }
+
+    /// Follows the story being played, each in its own file.
+    fn follow(&mut self, now: u64) {
+        let Some(answer) = (self.ask)() else {
+            // No map, or an older one: a single file, and nothing to wait for.
+            self.held = None;
+            return;
+        };
+        if self.ped.is_none() {
+            return;
+        }
+        let waited = self.held.map(|since| now - since);
+        if answer == DECIDING {
+            match waited {
+                None => self.hold(now),
+                Some(waited) if waited >= DECIDED_WITHIN => self.held = None,
+                Some(_) => {}
+            }
+            return;
+        }
+        if waited.is_some_and(|waited| waited < ARRIVAL) {
+            return;
+        }
+        let story = answer as u32;
+        if story != self.story {
+            if waited.is_none() {
+                self.recorder.flush();
+                self.write();
+            }
+            self.change_story(story);
+        }
+        if self.held.take().is_some() {
+            self.next_write = now;
+        }
+    }
+
+    fn change_story(&mut self, story: u32) {
+        self.story = story;
+        if !self.unwritten.is_empty() {
+            log("points de l'histoire precedente perdus : son fichier n'a pas pu etre ecrit");
+            self.unwritten.clear();
+        }
+        self.write_failed = false;
+        // The first point there is not linked to the last one here.
+        self.encoder.lose();
+        if let Some(file) = &mut self.file {
+            *file = TrackFile::new(file.path().with_file_name(track_name(story)));
+        }
+        log(&format!("histoire {story:08x}, trajet {}", track_name(story)));
+    }
+
     /// Reads where the player is and gives it to the recorder.
     fn read(&mut self, now: u64) {
         let ped = player_ped();
@@ -325,6 +407,9 @@ impl Mod {
             // A loading screen, another character, a teleport: not a way travelled.
             self.recorder.cut();
             self.dead = false;
+            if self.ped.is_none() {
+                self.hold(now);
+            }
             return;
         };
         let [x, y, z] = call_vec3(GET_ENTITY_COORDS, &[Arg::Entity(ped), Arg::Bool(true)]);
@@ -394,7 +479,7 @@ impl Mod {
             // Once per failure, not every 10 seconds.
             Err(e) if !self.write_failed => {
                 self.write_failed = true;
-                log(&format!("ecriture de {TRACK_FILE} impossible, nouvel essai dans 10 s : {e}"));
+                log(&format!("ecriture de {} impossible, nouvel essai dans 10 s : {e}", track_name(self.story)));
             }
             Err(_) => {}
         }
@@ -404,7 +489,7 @@ impl Mod {
 extern "C" fn script_main() {
     commun::run(|| {
         log(concat!("version ", env!("CARGO_PKG_VERSION"), " demarree"));
-        Mod::new(commun::folder().map(|dir| TrackFile::new(dir.join(TRACK_FILE))))
+        Mod::new(commun::folder().map(|dir| TrackFile::new(dir.join(track_name(0)))), histoire::ask)
     });
 }
 
@@ -437,9 +522,9 @@ mod tests {
     fn stopping_after_an_error_writes_the_track_up_to_the_player() {
         let dir = std::env::temp_dir().join(format!("retrace-stop-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(TRACK_FILE);
+        let path = dir.join(track_name(0));
         let _ = std::fs::remove_file(&path);
-        let mut state = Mod::new(Some(TrackFile::new(path.clone())));
+        let mut state = Mod::new(Some(TrackFile::new(path.clone())), || None);
         for i in 0..40 {
             state.recorder.push(Sample { x: i as f32 * 2.0, y: 5.0, z: 0.0, t: i * 50, mode: Mode::Car, who: Who::Jason, vehicle: Vehicle::default() });
         }
@@ -448,6 +533,154 @@ mod tests {
         assert_eq!(points.iter().map(|p| p.x).collect::<Vec<_>>(), [0.0, 78.0]);
         assert_eq!(state.written, 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    thread_local! {
+        /// What the map answers.
+        static ANSWER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// A recorder in a folder of its own, driven from 0 to 78 m, then on.
+    struct Drive {
+        dir: std::path::PathBuf,
+        state: Mod,
+        now: u64,
+        x: f32,
+    }
+
+    impl Drive {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("retrace-histoires-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let state = Mod::new(Some(TrackFile::new(dir.join(track_name(0)))), || ANSWER.get());
+            Self { dir, state, now: 1_000, x: 0.0 }
+        }
+
+        /// The end of a tick, without the game.
+        fn tick(&mut self) {
+            self.now += 50;
+            if self.now >= self.state.next_ask {
+                self.state.next_ask = self.now + ASK_EVERY;
+                self.state.follow(self.now);
+            }
+            if self.now >= self.state.next_write && self.state.held.is_none() {
+                self.state.next_write = self.now + WRITE_EVERY;
+                self.state.write();
+            }
+        }
+
+        fn screen(&mut self) {
+            self.state.ped = None;
+            self.state.recorder.cut();
+            for _ in 0..40 {
+                self.state.hold(self.now);
+                self.tick();
+            }
+        }
+
+        /// Drives for this long, 40 m/s, from `x`.
+        fn drive(&mut self, x: f32, ms: u64) {
+            self.state.ped = Some(Entity(1, 1));
+            self.x = x;
+            for _ in 0..ms / 50 {
+                self.x += 2.0;
+                self.state.recorder.push(Sample { x: self.x, y: 0.0, z: 0.0, t: self.now, mode: Mode::Car, who: Who::Jason, vehicle: Vehicle::default() });
+                if self.state.recorder.marked() {
+                    self.state.next_write = self.now;
+                }
+                self.tick();
+            }
+        }
+
+        fn track(&self, story: u32) -> Vec<(f32, u8)> {
+            let bytes = std::fs::read(self.dir.join(track_name(story))).unwrap_or_default();
+            track::decode(&bytes).unwrap_or_default().iter().map(|p| (p.x, p.flags)).collect()
+        }
+    }
+
+    impl Drop for Drive {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn each_story_goes_to_its_own_file_with_nothing_of_the_other() {
+        ANSWER.set(Some(0));
+        let mut d = Drive::new("deux");
+        d.drive(0.0, 3_000);
+        // New Game: the map takes 15 seconds to be sure.
+        ANSWER.set(Some(DECIDING));
+        d.screen();
+        let old = d.track(0);
+        assert_eq!((old[0], old.last().unwrap().0), ((2.0, track::BREAK), 120.0), "written up to the screen");
+        d.drive(5_000.0, 15_000);
+        assert!(d.track(0) == old && d.track(0x64).is_empty());
+        ANSWER.set(Some(0x64));
+        d.drive(d.x, 12_000);
+        let new = d.track(0x64);
+        assert_eq!(new[0], (5_002.0, track::BREAK), "from its first step");
+        assert!(new.iter().all(|p| p.0 > 5_000.0) && new.last().unwrap().0 > 5_600.0);
+        // Back to the first one, 3 m from where it was left: still not linked to it by mistake.
+        ANSWER.set(Some(DECIDING));
+        d.screen();
+        let new = d.track(0x64);
+        ANSWER.set(Some(0));
+        d.drive(new.last().unwrap().0, 12_000);
+        assert_eq!(d.track(0x64), new);
+        assert_eq!(d.track(0)[..old.len()], old);
+        assert_eq!(d.track(0)[old.len()].1, track::BREAK);
+    }
+
+    #[test]
+    fn the_same_story_after_a_loading_screen_is_written_almost_at_once() {
+        ANSWER.set(Some(0));
+        let mut d = Drive::new("meme");
+        d.drive(0.0, 1_000);
+        d.screen();
+        let before = d.track(0).len();
+        d.drive(900.0, 400);
+        assert_eq!(d.track(0).len(), before, "the map may not have seen the screen yet");
+        d.drive(d.x, 500);
+        assert_eq!(d.track(0)[before], (902.0, track::BREAK));
+    }
+
+    #[test]
+    fn a_new_story_taken_back_goes_on_in_the_file_before() {
+        ANSWER.set(Some(0));
+        let mut d = Drive::new("retour");
+        d.drive(0.0, 1_000);
+        ANSWER.set(Some(0x64));
+        d.screen();
+        d.drive(500.0, 3_000);
+        ANSWER.set(Some(0));
+        d.drive(d.x, 11_000);
+        assert!(d.track(0x64).iter().all(|p| (500.0..=630.0).contains(&p.0)), "{:?}", d.track(0x64));
+        assert!(d.track(0).last().unwrap().0 > 640.0);
+    }
+
+    #[test]
+    fn without_a_map_that_knows_all_goes_to_one_file_as_before() {
+        ANSWER.set(None);
+        let mut d = Drive::new("seul");
+        d.drive(0.0, 1_000);
+        d.screen();
+        d.drive(900.0, 300);
+        assert!(d.track(0).contains(&(902.0, track::BREAK)));
+        assert_eq!(std::fs::read_dir(&d.dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_map_that_never_decides_loses_nothing() {
+        ANSWER.set(Some(DECIDING));
+        let mut d = Drive::new("jamais");
+        d.screen();
+        d.drive(0.0, 59_000);
+        assert!(d.track(0).is_empty());
+        d.drive(d.x, 3_000);
+        assert_eq!(d.track(0)[0], (2.0, track::BREAK));
+        assert!(d.track(0).last().unwrap().0 > 2_000.0);
     }
 
     #[test]

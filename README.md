@@ -17,6 +17,7 @@ Zelda, for Jason and Lucia.
 - **Draws it on the pause menu's map** when you press a button. It stays hidden the rest of the time.
 - **Replays it** in the order you played it, with a small figure walking the line, or in the vehicle you were in: a sedan,
   an SUV, a pickup, a bus, a motorcycle, a motocross, a boat, a helicopter... There are 22 of them.
+- **Each story has its own route.** Start a New Game and it begins on a blank map. Load a save of the other story, and its route is back.
 - **Tells Jason from Lucia.** Jason is blue, Lucia is peach, and each has their own figure.
 - **Shows all of it, or only what is recent.** A setting keeps the last hours of play, or the current session. Nothing is erased.
 
@@ -66,8 +67,12 @@ To update, copy the two folders again and replace both files: they go together. 
 converted the first time you play, and the old file is kept next to it as `Retrace.v2.trk`. If you moved `Retrace.asi` to
 `plugins`, replace it there, and do not leave a second one in `mods`.
 
-Your route is saved in `Retrace.trk`, next to `Retrace.asi`: in `mods` with this install. With the game closed, delete that
-file to start again from nothing. To see only what you did lately and keep the rest, use `trajet_periode` below.
+Your route is saved in `Retrace.trk`, next to `Retrace.asi`: in `mods` with this install. Every other story you begin has a
+file of its own there, `Retrace-` and eight characters. With the game closed, delete a file to start that route again from
+nothing. To see only what you did lately and keep the rest, use `trajet_periode` below.
+
+To tell the stories apart, Retrace puts a mark of 15 characters in your saves, through VISE. The game ignores it, and so it
+does if you remove the mod.
 
 If something goes wrong, look for `[Retrace]` in `mods\ViceHook.log` and `[RetraceMap]` in `vise.log`. The logs are in French.
 
@@ -107,7 +112,12 @@ French: the mod was first called Trajet. If there is a `ReglagesMods.ini` in bot
 
 ## Known limits
 
-- There is one route for all your saves. If you load an older save, what you did since then stays on the map.
+- If you load an older save of the same story, what you did since then stays on the map.
+- Saves made before Retrace 0.16.0 all share the route there was. What was already mixed cannot be sorted out.
+- After updating, load your save once and save again before you start a New Game. Otherwise the new story may go on with the
+  old route.
+- A new story is recognised about 15 seconds after it begins, by its prologue. Nothing is lost meanwhile. Starting over during
+  the prologue goes on with the same route.
 - A taxi ride or a move made by a mission looks like a teleport.
 - A jump of less than 15 m on foot, or 50 m in a vehicle, is joined by a straight line.
 - What was recorded before Retrace 0.12.0 does not say which vehicle it was. It shows as a car, a motorcycle, a boat or a plane.
@@ -132,6 +142,8 @@ French: the mod was first called Trajet. If there is a `ReglagesMods.ini` in bot
 - **Placed on the map.** Each point is drawn at its real altitude. The view of the map is read from the game's memory.
 - **Vulkan, on Linux.** Proton turns the game's Direct3D 12 into Vulkan. Retrace takes the image just before it is shown
   (`carte/src/vulkan`). A test plays the part of the game and checks the pixels. On Windows nothing of this is used.
+- **Stories.** VISE keeps the mark in each save (`carte/src/histoire.rs`). The recorder asks the map which story it is, and
+  holds its points back after a loading screen until it knows. In doubt, the route goes on in the same file.
 - **File format.** Described at the top of `enregistreur/src/track.rs`: a 32-byte header, then 23 bytes per point.
 
 ## Build

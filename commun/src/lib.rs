@@ -8,6 +8,7 @@
 //! runs through [`run`]: an internal error stops that mod alone, after it puts
 //! back what it changed, and the game carries on.
 
+pub mod histoire;
 pub mod reglages;
 
 use std::any::Any;

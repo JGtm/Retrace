@@ -5,9 +5,11 @@
 //! (core/include/vise/{game_ui,dx12_imgui_overlay}.hpp, VISE 0.9.5).
 
 use crate::barre::{Atlas, Font, Glyph};
+use crate::histoire::{Mark, Saved};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 
+const ERR_OUT_OF_MEMORY: i32 = 5;
 const ERR_NOT_FOUND: i32 = 6;
 const ERR_UNAVAILABLE: i32 = 7;
 
@@ -80,6 +82,21 @@ struct Bridge {
     draw_game_atlas: Option<DrawFn>,
 }
 
+/// The same table, up to the data kept in the saves.
+#[repr(C)]
+struct Saves {
+    size: u32,
+    version: u32,
+    available: u32,
+    reserved: u32,
+    ctx: *mut c_void,
+    others: [usize; 49],
+    get: Option<SavedFn>,
+    set: Option<KeepFn>,
+}
+
+type SavedFn = unsafe extern "C" fn(*mut c_void, *const c_char, *mut u64, *mut c_char, u32, *mut u32, *mut i32) -> i32;
+type KeepFn = unsafe extern "C" fn(*mut c_void, *const c_char, u64, *const c_char, u32) -> i32;
 type GetFn = unsafe extern "C" fn(*mut c_void, u32) -> i32;
 type AtlasFn = unsafe extern "C" fn(*mut c_void, *mut *const RawAtlas, *mut *const c_char) -> i32;
 type DrawFn =
@@ -112,6 +129,39 @@ fn table<T>(name: &CStr) -> Option<T> {
             && out.as_ptr().cast::<u32>().read() as usize >= size_of::<T>();
         wrote.then(|| out.assume_init())
     }
+}
+
+/// The name of our mark in the saves.
+const MARK: &CStr = c"Retrace";
+
+/// Which load of a save this is, and the mark of that save. None when this
+/// VISE cannot keep anything in the saves. In VISE's tick only: the first
+/// time, it may read the save's file.
+pub fn saved() -> Option<(u64, Saved)> {
+    let saves = table::<Saves>(c"vise_core_get_gameui_api")?;
+    let mut text = [0_u8; 256];
+    let (mut generation, mut size, mut present) = (0, 0, 0);
+    // SAFETY: The function and its context come from the same table; it
+    // writes at most the length given.
+    let status = unsafe {
+        saves.get?(saves.ctx, MARK.as_ptr(), &mut generation, text.as_mut_ptr().cast(), text.len() as u32, &mut size, &mut present)
+    };
+    let saved = match (status, present) {
+        (0, 0) => Saved::Nothing,
+        (0, 1) => text.get(..size as usize).and_then(Mark::read).map_or(Saved::Unknown, Saved::Mark),
+        (0, _) | (ERR_OUT_OF_MEMORY, 1) => Saved::Unknown,
+        _ => return None,
+    };
+    Some((generation, saved))
+}
+
+/// Puts the mark in the saves to come. False when the game is reading a save, or has read another one.
+pub fn keep(generation: u64, mark: Mark) -> bool {
+    let text = mark.text();
+    table::<Saves>(c"vise_core_get_gameui_api").is_some_and(|saves| {
+        // SAFETY: As above; VISE copies the text.
+        saves.set.is_some_and(|set| unsafe { set(saves.ctx, MARK.as_ptr(), generation, text.as_ptr().cast(), text.len() as u32) == 0 })
+    })
 }
 
 pub enum Answer {

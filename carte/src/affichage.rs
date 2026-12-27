@@ -7,6 +7,7 @@ use crate::dessin::{Canvas, STEP, Scene, next_step};
 use crate::lecteur::{Button, Player, Press};
 use crate::lecture::{Replay, Spot, dist, spots};
 use crate::track::{self, BREAK, Mode, Point, Vehicle, Who};
+use commun::histoire::track_name;
 use commun::reglages::Reglages;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,6 @@ use std::path::{Path, PathBuf};
 const CLOSED_AFTER: f64 = 1.0;
 /// While the game is not found in memory, it is looked for this often, in seconds.
 const LOOK_EVERY: f64 = 1.0;
-const TRACK_FILE: &str = "Retrace.trk";
 
 /// Which part of the track is shown. The file keeps everything.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -106,6 +106,8 @@ const TAIL_WRITTEN: u64 = 20_000;
 /// The recorder writes at once where the player arrives after a jump or a
 /// death; the position is read here a moment later, in milliseconds.
 const TAIL_LATE: u64 = 500;
+/// After a loading screen it waits to know which story it is, twice as long.
+const TAIL_ARRIVED: u64 = 1_500;
 
 impl Tail {
     /// `riding`: the player is in or on a vehicle.
@@ -122,6 +124,11 @@ impl Tail {
         }
     }
 
+    /// Leaves out what came before `from_ms`: it was in another story.
+    pub fn forget(&mut self, from_ms: u64) {
+        self.0.retain(|p| p.1 >= from_ms);
+    }
+
     /// The character being played.
     fn played(&self) -> Who {
         self.0.back().map_or(Who::Unknown, |p| p.2)
@@ -135,7 +142,7 @@ impl Tail {
         // since. An arrival is written at once: the player may have been
         // there a few seconds before too, on the way in through a door.
         let same = last.zip(written).and_then(|(l, written)| {
-            let age = if l.flags & BREAK != 0 { TAIL_LATE } else { TAIL_WRITTEN };
+            let age = if l.flags & BREAK != 0 { TAIL_ARRIVED } else { TAIL_WRITTEN };
             let from = self.0.partition_point(|p| p.1 <= written.saturating_sub(age)).saturating_sub(1);
             let to = self.0.partition_point(|p| p.1 <= written + TAIL_LATE);
             // The other character may have stood at the same place.
@@ -197,7 +204,9 @@ pub struct Display {
     /// was installed in, which may not be the one of the recorder.
     files: [(PathBuf, Reglages); 2],
     settings: Settings,
+    /// The file of the story being played, in the recorder's folder.
     track_file: PathBuf,
+    story: u32,
     /// The track files, and how many points each had when the game started:
     /// what comes after is the current session.
     launched: Vec<(PathBuf, usize)>,
@@ -234,12 +243,13 @@ pub struct Display {
 impl Display {
     /// `mods` is the folder of Retrace.trk until `recorded_in`, beside the plugins folder.
     pub fn new(mods: PathBuf) -> Self {
-        let tracks = [mods.with_file_name("plugins"), mods.clone()].map(|dir| dir.join(TRACK_FILE));
+        let tracks = [mods.with_file_name("plugins"), mods.clone()].map(|dir| dir.join(track_name(0)));
         Self {
             launched: tracks.into_iter().map(|file| (file.clone(), count(&file))).collect(),
             files: [mods.with_file_name("plugins"), mods.clone()].map(|dir| (dir.join(commun::SETTINGS_FILE), Reglages::default())),
             settings: Settings::read(&Reglages::default()),
-            track_file: mods.join(TRACK_FILE),
+            track_file: mods.join(track_name(0)),
+            story: 0,
             size: Size::default(),
             delay: Delay::default(),
             game: None,
@@ -401,15 +411,36 @@ impl Display {
     /// ViceHook may load the recorder from a temporary copy, whose folder has none:
     /// the track is then still read in `mods`. True when the folder is taken.
     pub fn recorded_in(&mut self, folder: &Path) -> bool {
-        let file = folder.join(TRACK_FILE);
-        let there = file.is_file();
+        let file = folder.join(track_name(self.story));
+        let there = file.is_file() || folder.join(track_name(0)).is_file();
         if there {
-            if !self.launched.iter().any(|(known, _)| *known == file) {
-                self.launched.push((file.clone(), count(&file)));
-            }
-            self.track_file = file;
+            self.take(file);
         }
         there
+    }
+
+    /// The story being played from now on. True when it is another one: its
+    /// track takes the place of the one on screen.
+    pub fn story(&mut self, story: u32) -> bool {
+        if story == self.story {
+            return false;
+        }
+        self.story = story;
+        self.take(self.track_file.with_file_name(track_name(story)));
+        self.shown = None;
+        true
+    }
+
+    /// Whether the first story has a track already.
+    pub fn first_used(&self) -> bool {
+        count(&self.track_file.with_file_name(track_name(0))) > 0
+    }
+
+    fn take(&mut self, file: PathBuf) {
+        if !self.launched.iter().any(|(known, _)| *known == file) {
+            self.launched.push((file.clone(), count(&file)));
+        }
+        self.track_file = file;
     }
 
     /// Whether the map is on screen: the first button is then sorted here, a
@@ -481,7 +512,7 @@ impl Display {
             replay.length(),
             replay.speed,
             replay.jumps(),
-            stored.err().map(|e| format!(", Retrace.trk illisible : {e}")).unwrap_or_default()
+            stored.err().map(|e| format!(", {} illisible : {e}", track_name(self.story))).unwrap_or_default()
         );
         self.shown = Some((spots, Player::new(replay, settings.animation)));
         line
@@ -605,7 +636,7 @@ mod tests {
         const HOUR: u64 = 3_600_000;
         let way: Vec<(f32, u64)> = (0..=5).map(|h| (h as f32 * 100.0, h * HOUR)).collect();
         let f = Folder::new("heures", "", &way);
-        let before = std::fs::read(f.0.join(TRACK_FILE)).unwrap();
+        let before = std::fs::read(f.0.join(track_name(0))).unwrap();
         for (value, lines) in [("tout", 5), ("1", 1), ("2", 2), ("3,5", 3), ("100", 5)] {
             std::fs::write(f.0.join("ReglagesMods.ini"), format!("trajet_periode = {value}\n")).unwrap();
             let mut d = Display::new(f.0.clone());
@@ -615,7 +646,7 @@ mod tests {
             assert!(line.unwrap().contains("6 points enregistres et 0 recents"));
             assert!(d.shown.unwrap().0[0].flags & BREAK != 0, "nothing comes before the first point shown");
         }
-        assert_eq!(std::fs::read(f.0.join(TRACK_FILE)).unwrap(), before);
+        assert_eq!(std::fs::read(f.0.join(track_name(0))).unwrap(), before);
     }
 
     #[test]
@@ -634,7 +665,7 @@ mod tests {
                 e.encode(&Point { x, y: 0.0, z: Some(0.0), t, mode: Mode::Foot, flags, who: Who::Unknown, vehicle: Default::default() })
             })
             .collect();
-        TrackFile::new(f.0.join(TRACK_FILE)).append(&bytes).unwrap();
+        TrackFile::new(f.0.join(track_name(0))).append(&bytes).unwrap();
         d.close();
         let (sheet, _) = hold(&mut d, &game(), 5.0, &Tail::default());
         assert_eq!(track(&sheet, BLUE), [([1260.0, 600.0], [1360.0, 600.0]), ([1010.0, 600.0], [1020.0, 600.0])]);
@@ -650,8 +681,8 @@ mod tests {
         d.close();
         assert!(track(&hold(&mut d, &game(), 9.0, &Tail::default()).0, BLUE).is_empty());
         // The file was deleted during the game: all of the new one is of this session.
-        std::fs::remove_file(f.0.join(TRACK_FILE)).unwrap();
-        TrackFile::new(f.0.join(TRACK_FILE)).append(&bytes[..2 * track::POINT_LEN]).unwrap();
+        std::fs::remove_file(f.0.join(track_name(0))).unwrap();
+        TrackFile::new(f.0.join(track_name(0))).append(&bytes[..2 * track::POINT_LEN]).unwrap();
         assert!(d.recorded_in(&f.0));
         d.close();
         assert_eq!(track(&hold(&mut d, &game(), 13.0, &Tail::default()).0, BLUE).len(), 1);
@@ -665,7 +696,7 @@ mod tests {
         // Written before the recorder is found: still of this session.
         let (x, t, flags) = (300.0, 0, BREAK);
         let more = Encoder::default().encode(&Point { x, y: 0.0, z: Some(0.0), t, mode: Mode::Foot, flags, who: Who::Unknown, vehicle: Default::default() });
-        TrackFile::new(plugins.0.join(TRACK_FILE)).append(&more).unwrap();
+        TrackFile::new(plugins.0.join(track_name(0))).append(&more).unwrap();
         assert!(d.recorded_in(&plugins.0));
         assert!(hold(&mut d, &game(), 1.0, &Tail::default()).1.unwrap().contains("session en cours : 1 points montres"));
     }
@@ -955,6 +986,48 @@ mod tests {
     }
 
     #[test]
+    fn each_story_shows_its_own_track() {
+        let f = Folder::new("histoires", "trajet_periode = session\n", &[(0.0, 0), (100.0, 60_000)]);
+        let mut e = Encoder::default();
+        let mut way = |xs: &[f32]| -> Vec<u8> {
+            xs.iter()
+                .flat_map(|&x| e.encode(&Point { x, y: 0.0, z: Some(0.0), t: 0, mode: Mode::Foot, flags: 0, who: Who::Unknown, vehicle: Default::default() }))
+                .collect()
+        };
+        let other = f.0.join(track_name(0x64));
+        TrackFile::new(other.clone()).append(&way(&[10.0, 20.0, 30.0])).unwrap();
+        let mut d = Display::new(f.0.clone());
+        assert!(d.recorded_in(&f.0) && d.first_used() && !d.story(0));
+        assert!(hold(&mut d, &game(), 1.0, &Tail::default()).1.unwrap().starts_with("trajet affiche : 2 points"));
+        // Another save is loaded: what was on screen goes, the session of that story starts here.
+        assert!(d.story(0x64) && d.shown.is_none() && !d.story(0x64));
+        TrackFile::new(other).append(&way(&[40.0, 50.0])).unwrap();
+        let line = hold(&mut d, &game(), 5.0, &Tail::default()).1.unwrap();
+        assert!(line.starts_with("trajet affiche : 5 points") && line.contains("session en cours : 2 points"), "{line}");
+        // A story without a file yet, then the first one again.
+        assert!(d.story(7));
+        let line = hold(&mut d, &game(), 10.0, &Tail::default()).1.unwrap();
+        assert!(line.starts_with("trajet affiche : 0 points") && line.contains("Retrace-00000007.trk illisible"), "{line}");
+        assert!(d.story(0));
+        assert!(hold(&mut d, &game(), 15.0, &Tail::default()).1.unwrap().starts_with("trajet affiche : 2 points"));
+        // A player whose first file is gone: the folder is still the right one.
+        std::fs::remove_file(f.0.join(track_name(0))).unwrap();
+        assert!(!d.first_used() && !d.recorded_in(&f.0));
+        d.story(0x64);
+        assert!(d.recorded_in(&f.0));
+    }
+
+    #[test]
+    fn what_was_walked_in_the_other_story_is_forgotten() {
+        let mut tail = Tail::default();
+        for i in 0..8 {
+            tail.push([i as f32 * 10.0, 0.0, 0.0], i * 250, Who::Jason, false);
+        }
+        tail.forget(1_000);
+        assert_eq!(tail.after(None, None).iter().map(|p| p.x).collect::<Vec<_>>(), [40.0, 50.0, 60.0, 70.0]);
+    }
+
+    #[test]
     fn the_menu_may_write_its_settings_in_plugins_at_any_time() {
         let mods = Folder::new("deux/mods", "trajet_epaisseur = 0.5\ntrajet_personnage_joue = 1\n", &[(0.0, 0), (100.0, 60_000)]);
         let plugins = mods.0.with_file_name("plugins");
@@ -985,7 +1058,7 @@ mod tests {
     #[test]
     fn a_recorder_folder_without_a_track_is_not_taken() {
         let (mods, copy) = (Folder::new("mods", "", &[(0.0, 0), (100.0, 60_000)]), Folder::new("copie", "", &[(0.0, 0)]));
-        std::fs::remove_file(copy.0.join(TRACK_FILE)).unwrap();
+        std::fs::remove_file(copy.0.join(track_name(0))).unwrap();
         let mut d = Display::new(mods.0.clone());
         assert!(!d.recorded_in(&copy.0));
         assert!(hold(&mut d, &game(), 1.0, &Tail::default()).1.unwrap().starts_with("trajet affiche : 2 points"));
