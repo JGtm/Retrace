@@ -113,6 +113,7 @@ French: the mod was first called Trajet. If there is a `ReglagesMods.ini` in bot
 ## Known limits
 
 - If you load an older save of the same story, what you did since then stays on the map.
+- **One route per story has not been tried in the game with a New Game yet**, only in test programs: reports are welcome.
 - Saves made before Retrace 0.16.0 all share the route there was. What was already mixed cannot be sorted out.
 - After updating, load your save once and save again before you start a New Game. Otherwise the new story may go on with the
   old route.
