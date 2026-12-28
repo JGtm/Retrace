@@ -1,5 +1,6 @@
 //! The built RetraceMap.dll under its real name, beside a stand-in vise_core.dll
-//! that keeps the mark in a save: the recorder's question gets the right answer.
+//! that keeps the mark in a save: the recorder's question gets the right answer,
+//! and the tracks without a save are put aside.
 use RetraceMap::*;
 use commun::histoire::{DECIDING, ask};
 use std::ffi::c_void;
@@ -68,6 +69,16 @@ fn load(path: &std::path::Path) -> *mut c_void {
     module
 }
 
+/// A save on the disk, as VODKA writes it, with this mark.
+fn save(data: &std::path::Path, mark: &str) {
+    let save = data.join(r"7952987A\saves\0009000000000001\00000000-0000\SARC0000~f3a9b4e1a0576c96\v5");
+    std::fs::create_dir_all(&save).unwrap();
+    let names = ["SARC0000", "SARC0000", "Retrace", "Save Game Data", "Save Game Header"];
+    let manifest: Vec<u8> = names.iter().flat_map(|n| [&(n.len() as u32).to_le_bytes(), n.as_bytes()].concat()).collect();
+    std::fs::write(save.join("manifest"), manifest).unwrap();
+    std::fs::write(save.join("0"), mark).unwrap();
+}
+
 #[test]
 fn the_recorder_is_told_the_story_of_the_save() {
     let built: PathBuf = std::env::current_exe().unwrap().parent().unwrap().into();
@@ -75,6 +86,16 @@ fn the_recorder_is_told_the_story_of_the_save() {
     let dir = std::env::temp_dir().join(format!("retrace-e2e-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(built.join("RetraceMap.dll"), dir.join("RetraceMap.asi")).unwrap();
+    // Any library does for the recorder: only its place counts.
+    std::fs::copy(built.join("vise_core.dll"), dir.join("Retrace.asi")).unwrap();
+    load(&dir.join("Retrace.asi"));
+    let (data, aside) = (dir.join("data"), dir.join("Retrace-set-aside"));
+    save(&data, "RTR1 0000002f 1");
+    std::fs::create_dir_all(&aside).unwrap();
+    std::fs::write(aside.join("Retrace-0000002f.trk"), "2f").unwrap();
+    std::fs::write(dir.join("Retrace-00000099.trk"), "99").unwrap();
+    // SAFETY: The only test of this program; the map is not there yet.
+    unsafe { std::env::set_var("LARP_DATA_DIR", &data) };
     assert_eq!(ask(), None, "no map yet");
     let map = load(&dir.join("RetraceMap.asi"));
 
@@ -113,6 +134,7 @@ fn the_recorder_is_told_the_story_of_the_save() {
     assert_eq!((ask(), next_save().as_str()), (Some(0), ""), "known at once, not written while the game may read again");
     play(5.0);
     assert_eq!(next_save(), "RTR1 00000000 1");
+    assert!(dir.join("Retrace-00000099.trk").is_file(), "story 0 is not in the saves yet: nothing moves");
     // A save of another story is loaded.
     unsafe { game_loads(b"RTR1 0000002f 1".as_ptr(), 15) };
     SCREEN.store(true, Ordering::Relaxed);
@@ -121,6 +143,10 @@ fn the_recorder_is_told_the_story_of_the_save() {
     SCREEN.store(false, Ordering::Relaxed);
     play(0.5);
     assert_eq!(ask(), Some(0x2F));
+    assert_eq!(std::fs::read(dir.join("Retrace-0000002f.trk")).unwrap(), b"2f", "back with its save");
+    play(1.0);
+    assert_eq!(std::fs::read(aside.join("Retrace-00000099.trk")).unwrap(), b"99", "no save has it");
+    assert!(!dir.join("Retrace-00000099.trk").exists());
     // New Game: no save is read, and the prologue is not over.
     BEGUN.store(false, Ordering::Relaxed);
     SCREEN.store(true, Ordering::Relaxed);
@@ -134,5 +160,6 @@ fn the_recorder_is_told_the_story_of_the_save() {
     assert_eq!(next_save(), format!("RTR1 {new:08x} 0"));
     let logs = LOGS.lock().unwrap();
     assert!(logs.iter().any(|l| l.contains("nouvelle histoire")) && !logs.iter().any(|l| l.contains("arret apres une erreur")), "{logs:#?}");
+    assert!(["Retrace-0000002f.trk repris", "Retrace-00000099.trk mis de cote"].iter().all(|what| logs.iter().any(|l| l.contains(what))), "{logs:#?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

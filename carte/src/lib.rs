@@ -30,6 +30,7 @@ pub mod histoire;
 pub mod jeu;
 pub mod lecteur;
 pub mod lecture;
+pub mod rangement;
 pub mod retenue;
 pub mod vehicules;
 pub mod voile;
@@ -48,12 +49,14 @@ use commun::histoire::DECIDING;
 use dessin::{Canvas, Colour};
 use histoire::{Look, Stories};
 use jeu::{Answer, Painter};
+use rangement::Done;
 use std::ffi::c_void;
 use std::hash::{BuildHasher, RandomState};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
-use std::time::Instant;
+use std::thread::JoinHandle;
+use std::time::{Instant, SystemTime};
 use track::Who;
 
 const OK: i32 = 0;
@@ -199,6 +202,11 @@ static STORIES: LazyLock<Mutex<Stories>> = LazyLock::new(Mutex::default);
 static STORY: AtomicU64 = AtomicU64::new(DECIDING);
 /// The recorder asked: it keeps a file per story. An older one does not.
 static STORY_ASKED: AtomicBool = AtomicBool::new(false);
+/// The tracks without a save are being put aside, see `rangement`. Apart from
+/// the game, which never waits for the disk.
+static TIDYING: Mutex<Option<JoinHandle<Done>>> = Mutex::new(None);
+/// Once per game is enough, and a few failures too.
+static TIDY_LEFT: AtomicU8 = AtomicU8::new(3);
 /// When VISE last asked to draw, in milliseconds since START. 0: never.
 static HUD_ASKED: AtomicU64 = AtomicU64::new(0);
 /// When the game was first seen being played, in the same way.
@@ -607,6 +615,42 @@ fn begun() -> bool {
     })
 }
 
+/// A story is played from now on: its track is back in its place, before
+/// anything reads it or writes to it.
+fn track_in_place(story: u32) {
+    let Some(folder) = commun::folder_of("Retrace.asi") else { return };
+    match rangement::bring_back(&folder, story) {
+        Ok(false) => {}
+        Ok(true) => log(LOG_INFO, &format!("trajet {} repris : son histoire est de nouveau jouee", commun::histoire::track_name(story))),
+        Err(why) => log(LOG_ERROR, &format!("trajet de cote pas repris, {why}")),
+    }
+}
+
+/// Puts aside the tracks that no save holds any more, without waiting.
+fn start_tidying(story: u32) {
+    let mut tidying = lock(&TIDYING);
+    if tidying.is_some() || TIDY_LEFT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Some(folder) = commun::folder_of("Retrace.asi") else { return };
+    let work = move || rangement::tidy(&folder, &rangement::data_folders(), story, SystemTime::now());
+    *tidying = std::thread::Builder::new().name("Retrace rangement".to_owned()).spawn(work).ok();
+}
+
+/// Says what was put aside, once it is done.
+fn end_tidying() {
+    let done = lock(&TIDYING).take_if(|work| work.is_finished());
+    let Some(done) = done.map(|work| work.join().unwrap_or_default()) else { return };
+    for line in &done.lines {
+        log(LOG_INFO, line);
+    }
+    if done.finished {
+        TIDY_LEFT.store(0, Ordering::Relaxed);
+    } else if !done.lines.is_empty() {
+        TIDY_LEFT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Looks at which story is being played, and shows its track from then on.
 fn follow_story() {
     if !STORY_ASKED.load(Ordering::Relaxed) {
@@ -634,11 +678,18 @@ fn follow_story() {
         lock(&TAIL).forget((stories.entered() * 1000.0) as u64);
     }
     let Some(story) = stories.story() else { return };
+    let arrived = STORY.load(Ordering::Acquire) == DECIDING;
+    if arrived {
+        track_in_place(story);
+    }
     // The display first: it counts the points there before the recorder adds some.
     if lock(&DISPLAY).story(story) {
         log(LOG_INFO, &format!("histoire {story:08x}, trajet {}", commun::histoire::track_name(story)));
     }
     STORY.store(story.into(), Ordering::Release);
+    if arrived {
+        start_tidying(story);
+    }
 }
 
 unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
@@ -658,6 +709,7 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
             ask_atlas();
             find_recorder();
             follow_story();
+            end_tidying();
             draw_without_vise();
             if let Some(answer) = native(GET_CURRENT_LANGUAGE, &[]) {
                 FRENCH.store(answer[0] as u32 == LANGUAGE_FRENCH, Ordering::Relaxed);
@@ -733,6 +785,10 @@ pub extern "C" fn vise_plugin_shutdown() {
         }
     }
     retenue::stop(&Own);
+    // Its code goes away with the extension.
+    if let Some(work) = lock(&TIDYING).take() {
+        let _ = work.join();
+    }
     HOST.store(0, Ordering::Release);
 }
 

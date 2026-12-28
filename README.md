@@ -71,6 +71,10 @@ Your route is saved in `Retrace.trk`, next to `Retrace.asi`: in `mods` with this
 file of its own there, `Retrace-` and eight characters. With the game closed, delete a file to start that route again from
 nothing. To see only what you did lately and keep the rest, use `trajet_periode` below.
 
+When no save of such a story is left, erased or written over, its file goes to the `Retrace-set-aside` folder beside it. Put one of
+these saves back, and the route comes back too. After 30 days there, the file is erased. `Retrace.trk` and the route of the
+story you are playing are never touched. Saving never makes a new file: all the saves of a story share one.
+
 To tell the stories apart, Retrace puts a mark of 15 characters in your saves, through VISE. The game ignores it, and so it
 does if you remove the mod.
 
@@ -117,6 +121,8 @@ French: the mod was first called Trajet. If there is a `ReglagesMods.ini` in bot
 - Saves made before Retrace 0.16.0 all share the route there was. What was already mixed cannot be sorted out.
 - After updating, load your save once and save again before you start a New Game. Otherwise the new story may go on with the
   old route.
+- If you keep saves in several folders and switch between them in the VODKA launcher, play once in each with Retrace 0.17.0 or
+  later. A folder it has never seen does not count, and its routes could be erased after 30 days aside.
 - A new story is recognised about 15 seconds after it begins, by its prologue. Nothing is lost meanwhile. Starting over during
   the prologue goes on with the same route.
 - A taxi ride or a move made by a mission looks like a teleport.
@@ -145,6 +151,9 @@ French: the mod was first called Trajet. If there is a `ReglagesMods.ini` in bot
   (`carte/src/vulkan`). A test plays the part of the game and checks the pixels. On Windows nothing of this is used.
 - **Stories.** VISE keeps the mark in each save (`carte/src/histoire.rs`). The recorder asks the map which story it is, and
   holds its points back after a loading screen until it knows. In doubt, the route goes on in the same file.
+- **Tidying up.** Once per game, the map looks for these marks in the saves on the disk (`carte/src/rangement.rs`). If one save
+  cannot be read, or none has the mark of the story being played, nothing moves. The same goes for another folder of saves
+  used before that is no longer there: its path is kept in `Retrace-set-aside`.
 - **File format.** Described at the top of `enregistreur/src/track.rs`: a 32-byte header, then 23 bytes per point.
 
 ## Build
