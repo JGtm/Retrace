@@ -1,6 +1,6 @@
 //! What is drawn on the map: the line, the figure, the effects. The bar is in `barre`.
 
-use crate::barre::Atlas;
+use crate::barre::{self, Atlas};
 use crate::cadrage::{Clip, NEAR, View};
 use crate::lecture::{Replay, Spot, Step, leaving};
 use crate::track::Who;
@@ -98,6 +98,15 @@ pub fn next_step(step: f32, drawn: usize) -> f32 {
 /// Lines are cut this far outside of the screen.
 const MARGIN: f32 = 40.0;
 
+/// The game's own panels on its map: the bar of the tabs, all along the top, and
+/// the column of icons on the left. Left, top, right, bottom, in the units of
+/// `barre`, measured on pictures of the game. The line goes under them.
+const TABS: f32 = 92.3;
+const ICONS: [f32; 4] = [19.5, 110.0, 94.0, 622.0];
+/// The figure needs this much room under the tabs, and this much beside the icons.
+const HEAD: f32 = 40.0;
+const SIDE: f32 = 16.0;
+
 /// Where to draw, and with what view.
 pub struct Scene<'a> {
     pub view: View,
@@ -111,12 +120,12 @@ pub struct Scene<'a> {
     pub canvas: &'a mut dyn Canvas,
 }
 
-/// The part of a segment inside the screen and its margin.
-fn cut(a: [f32; 2], b: [f32; 2], screen: [f32; 2]) -> Option<([f32; 2], [f32; 2])> {
+/// The part of a segment between two corners, from 0 to 1 along it.
+fn between(a: [f32; 2], b: [f32; 2], low: [f32; 2], high: [f32; 2]) -> Option<(f32, f32)> {
     let (mut from, mut to) = (0.0_f32, 1.0_f32);
     for i in 0..2 {
         let d = b[i] - a[i];
-        for (p, q) in [(-d, a[i] + MARGIN), (d, screen[i] + MARGIN - a[i])] {
+        for (p, q) in [(-d, a[i] - low[i]), (d, high[i] - a[i])] {
             if p == 0.0 {
                 if q < 0.0 {
                     return None;
@@ -128,8 +137,18 @@ fn cut(a: [f32; 2], b: [f32; 2], screen: [f32; 2]) -> Option<([f32; 2], [f32; 2]
             }
         }
     }
-    let at = |k: f32| [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k];
-    (from <= to).then(|| (at(from), at(to)))
+    (from <= to).then_some((from, to))
+}
+
+/// The place `k` of the way from `a` to `b`: exactly those at both ends.
+fn part(a: [f32; 2], b: [f32; 2], k: f32) -> [f32; 2] {
+    if k == 1.0 { b } else { [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k] }
+}
+
+/// The part of a segment inside the screen and its margin.
+fn cut(a: [f32; 2], b: [f32; 2], screen: [f32; 2]) -> Option<Stroke> {
+    let (from, to) = between(a, b, [-MARGIN; 2], screen.map(|side| side + MARGIN))?;
+    Some((part(a, b, from), part(a, b, to)))
 }
 
 /// A segment on the screen, in pixels.
@@ -286,6 +305,33 @@ impl Scene<'_> {
         Split { done, to_go, whos }
     }
 
+    /// The game's panels, in pixels.
+    fn panels_of_the_game(&self) -> [[f32; 4]; 2] {
+        let u = barre::unit(self.screen);
+        [[-MARGIN * 2.0, -MARGIN * 2.0, self.screen[0] + MARGIN * 2.0, TABS * u], ICONS.map(|v| v * u)]
+    }
+
+    /// The line without what is under the game's panels: it ends, rounded, at
+    /// their edge. Each piece with the segment it comes from.
+    fn uncovered(&self, strokes: &[Stroke]) -> Vec<(Stroke, usize)> {
+        let half = (LINE * self.thick / 2.0 + EDGE_WIDTH) * self.unit();
+        let mut pieces: Vec<(Stroke, usize)> = strokes.iter().copied().zip(0..).collect();
+        for [left, top, right, bottom] in self.panels_of_the_game() {
+            let (low, high) = ([left - half, top - half], [right + half, bottom + half]);
+            pieces = pieces
+                .into_iter()
+                .flat_map(|((a, b), i)| match between(a, b, low, high) {
+                    None => [Some(((a, b), i)), None],
+                    Some((from, to)) => {
+                        [(from > 0.0).then(|| ((a, part(a, b, from)), i)), (to < 1.0).then(|| ((part(a, b, to), b), i))]
+                    }
+                })
+                .flatten()
+                .collect();
+        }
+        pieces
+    }
+
     /// Draws the bright line, each segment in the colour of its character.
     /// The whole edge goes under the whole line: at a crossing, or on a road
     /// taken twice, no edge cuts the line. `others`
@@ -293,7 +339,8 @@ impl Scene<'_> {
     /// Returns how many shapes were drawn.
     fn ink(&mut self, strokes: &[Stroke], whos: &[Who], others: usize) -> usize {
         let u = self.unit();
-        let dots = dots(strokes);
+        let (strokes, whos): (Vec<Stroke>, Vec<Who>) = self.uncovered(strokes).into_iter().map(|(s, i)| (s, whos[i])).unzip();
+        let dots = dots(&strokes);
         let shapes = strokes.len() + dots.len();
         self.edged = (others + shapes) * 2 <= if self.edged { EDGE_MAX.0 } else { EDGE_MAX.1 };
         let line = LINE * self.thick;
@@ -302,7 +349,7 @@ impl Scene<'_> {
             let colour = |i: usize| colour.unwrap_or_else(|| bright(whos[i]));
             let mut dots = dots.iter().peekable();
             // Run by run: where the two characters crossed, the last one is on top.
-            for run in runs(whos) {
+            for run in runs(&whos) {
                 for i in run.clone() {
                     self.canvas.line(strokes[i].0, strokes[i].1, colour(i), width * u);
                 }
@@ -337,7 +384,7 @@ impl Scene<'_> {
         // From the last run back: on a road both characters took, the last one shows.
         for run in runs(line.whos_done()).into_iter().rev() {
             let colour = faded(line.whos[run.start]);
-            for (a, b) in veil.add(&line.done[run]) {
+            for ((a, b), _) in self.uncovered(&veil.add(&line.done[run])) {
                 self.canvas.line(a, b, colour, width);
             }
         }
@@ -373,8 +420,12 @@ impl Scene<'_> {
         self.screen[1] / 1080.0
     }
 
+    /// The figure shows at `p`: on the screen, and clear of the game's panels.
     fn inside(&self, p: [f32; 2]) -> bool {
-        (0..2).all(|i| (0.0..=self.screen[i]).contains(&p[i]))
+        let u = self.unit();
+        let [tabs, [left, top, right, bottom]] = self.panels_of_the_game();
+        let by_the_icons = (left - SIDE * u..right + SIDE * u).contains(&p[0]) && (top..bottom + HEAD * u).contains(&p[1]);
+        (0.0..=self.screen[0]).contains(&p[0]) && (tabs[3] + HEAD * u..=self.screen[1]).contains(&p[1]) && !by_the_icons
     }
 
     /// First the figure vanishes where it was, then it comes back where it
@@ -554,13 +605,17 @@ impl Scene<'_> {
         }
     }
 
-    /// The figure is off the screen, towards `p`: a dot at the edge says where.
+    /// The figure is off the screen or under a panel, towards `p`: a dot at the edge says where.
     fn pointer(&mut self, p: [f32; 2], colour: Colour) {
         let u = self.unit();
         let half = [self.screen[0] / 2.0, self.screen[1] / 2.0];
         let d = [p[0] - half[0], p[1] - half[1]];
         let edge = 36.0 * u;
-        let k = ((half[0] - edge) / d[0].abs().max(1.0)).min((half[1] - edge) / d[1].abs().max(1.0));
+        // Beside the game's panels, not on them.
+        let [tabs, icons] = self.panels_of_the_game();
+        let across = half[0] - if d[0] < 0.0 { icons[2] + SIDE * u } else { edge };
+        let along = half[1] - if d[1] < 0.0 { tabs[3] + HEAD * u } else { edge };
+        let k = (across / d[0].abs().max(1.0)).min(along / d[1].abs().max(1.0)).min(1.0);
         let at = [half[0] + d[0] * k, half[1] + d[1] * k];
         self.canvas.disc(at, 9.0 * u, BLACK);
         self.canvas.disc(at, 6.5 * u, colour);
@@ -704,7 +759,66 @@ pub mod tests {
     fn lines_are_cut_at_the_edges_and_those_outside_left_out() {
         let s = [spot(-1e7, 0, BREAK), spot(0.0, 1, 0), spot(5000.0, 2, 0), spot(6000.0, 3, 0)];
         let sheet = draw(|scene| { scene.whole(&s); });
-        assert_eq!(sheet.of(BLUE), [([-40.0, 600.0], [960.0, 600.0]), ([960.0, 600.0], [1960.0, 600.0])]);
+        // Under the game's icons it does not show.
+        let (left, right) = (19.5 - HALF, 94.0 + HALF);
+        let near = |a: f32, b: f32| (a - b).abs() < 0.02;
+        let lines = sheet.of(BLUE);
+        assert_eq!((lines.len(), lines[0].0, lines[1].1, lines[2]), (3, [-40.0, 600.0], [960.0, 600.0], ([960.0, 600.0], [1960.0, 600.0])));
+        assert!(near(lines[0].1[0], left) && near(lines[1].0[0], right), "{lines:?}");
+    }
+
+    /// Half of the line and its edge, on SCREEN.
+    const HALF: f32 = (LINE / 2.0 + EDGE_WIDTH) * SCREEN[1] / 1080.0;
+
+    fn at(x: f32, y: f32, t: u64, flags: u8) -> Spot {
+        Spot { at: [x, y, 0.0], ..spot(0.0, t, flags) }
+    }
+
+    #[test]
+    fn the_line_never_covers_the_tabs_nor_the_icons_of_the_game() {
+        // Up through the tabs, along them, back down, then slantwise through the icons.
+        let s = [at(0.0, 0.0, 0, BREAK), at(100.0, 590.0, 10_000, 0), at(400.0, 580.0, 20_000, 0), at(500.0, 0.0, 30_000, 0), at(-960.0, 400.0, 40_000, 0)];
+        let r = Replay::new(&s, Some(1.0));
+        let u = barre::unit(SCREEN);
+        for t in [None, Some(5.0), Some(15.0), Some(35.0), Some(39.9)] {
+            for thick in [0.5, 1.0, 2.0] {
+                let mut sheet = Sheet::default();
+                let mut scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, thick, canvas: &mut sheet };
+                match t {
+                    None => scene.whole(&s),
+                    Some(t) => scene.replay(&s, &r, t),
+                };
+                assert!(sheet.lines.len() > 3);
+                let half = (LINE * thick / 2.0 + EDGE_WIDTH) * SCREEN[1] / 1080.0 - 0.01;
+                for &(a, b, colour) in sheet.lines.iter().filter(|l| [BLUE, EDGE, faded(Who::Unknown)].contains(&l.2)) {
+                    for k in 0..=1000 {
+                        let [x, y] = part(a, b, k as f32 / 1000.0);
+                        assert!(y >= TABS * u + half, "{colour:?} over the tabs at {x}, {y}");
+                        let icons = x > ICONS[0] * u - half && x < ICONS[2] * u + half && y > ICONS[1] * u - half && y < ICONS[3] * u + half;
+                        assert!(!icons, "{colour:?} over the icons at {x}, {y}");
+                    }
+                }
+            }
+        }
+        // It goes right up to them.
+        let sheet = draw(|scene| { scene.whole(&s); });
+        let top = sheet.of(BLUE).iter().flat_map(|l| [l.0[1], l.1[1]]).fold(f32::MAX, f32::min);
+        assert!((top - TABS * u - HALF).abs() < 0.02, "{top}");
+        assert!(sheet.discs.iter().any(|d| (d.0[1] - top).abs() < 0.02), "and ends rounded there");
+    }
+
+    #[test]
+    fn a_figure_under_a_panel_of_the_game_shows_as_a_dot_beside_it() {
+        // One pixel per metre: 560 up is under the tabs, 900 left under the icons.
+        for (x, y) in [(0.0, 560.0), (-900.0, 300.0)] {
+            let s = [at(x - 5.0, y, 0, BREAK), at(x + 5.0, y, 10_000, 0)];
+            let r = Replay::new(&s, Some(1.0));
+            let sheet = draw(|scene| { scene.replay(&s, &r, 5.0); });
+            assert!(sheet.lines.is_empty(), "{:?}", sheet.lines);
+            assert_eq!(sheet.discs.len(), 2, "{:?}", sheet.discs);
+            let [x, y] = sheet.discs[0].0;
+            assert!(y - 10.0 > TABS && !(x - 10.0 < ICONS[2] && y < ICONS[3]), "{x}, {y}");
+        }
     }
 
     #[test]
