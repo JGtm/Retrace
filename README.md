@@ -1,15 +1,13 @@
 # Retrace
 
-**See everywhere you have been in GTA VI, drawn on the game's own map, and watch it play back.** It is the Hero's Path of
-Zelda, for Jason and Lucia.
+![Retrace: everywhere you have been, replayed on the map](docs/poster.jpg)
 
-![In the game: the routes of Jason, in blue, and Lucia, in peach, on the map around Port Gellhorn, with a small car on the line](docs/map.png)
+**I wanted GTA VI's map to remember where I've been, like the Hero's Path in Zelda.** So now it does, and it plays the whole
+trip back. Story mode only, no game files modified. Made with AI help.
 
-*In the game, on the real map: Jason in blue, Lucia in peach.*
+![In the game: a small car, then Lucia on foot, go over her route on the map. What has been replayed turns see-through](docs/replay.gif)
 
-![Animation: the route appears on the map, then a small Lucia and a small Jason replay it in turn](docs/replay.gif)
-
-*The replay, drawn outside the game by the mod's own code, on a made-up map.*
+*The replay, in the game.*
 
 ## What it does
 
@@ -20,6 +18,10 @@ Zelda, for Jason and Lucia.
 - **Each story has its own route.** Start a New Game and it begins on a blank map. Load a save of the other story, and its route is back.
 - **Tells Jason from Lucia.** Jason is blue, Lucia is peach, and each has their own figure.
 - **Shows all of it, or only what is recent.** A setting keeps the last hours of play, or the current session. Nothing is erased.
+
+![In the game, zoomed out: the routes of Jason, in blue, and Lucia, in peach, from Port Gellhorn to Vice City](docs/map.jpg)
+
+*In the game, zoomed out: Jason in blue, Lucia in peach.*
 
 ![The figures and the effects: Lucia on foot, Jason on a motorcycle, the part already replayed, a character switch, a death, a respawn](docs/effects.png)
 
@@ -58,6 +60,7 @@ The words on the map are in French when the game is in French, and in English in
 Download the zip from the [releases](https://github.com/JGtm/Retrace/releases). With the game closed:
 
 1. Copy the zip's `mods` and `plugins` folders next to `vodka.exe`. They add `mods\Retrace.asi` and `plugins\RetraceMap.asi`.
+   Both are needed. Using VISE without a separate ViceHook? Put `Retrace.asi` in `plugins` too, not in `mods`.
 2. In `vise.ini`, add `overlay_init_delay_ms = 0`. Without it, the words on the map are not in the game's font. If the game
    hangs when it starts, remove that line.
 
