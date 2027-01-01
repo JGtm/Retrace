@@ -390,7 +390,7 @@ impl Display {
             barre::hint(canvas, screen, input.shown, main, words);
             return line;
         };
-        let mut scene = Scene { view, screen, step: self.step, edged: self.edged, thick: settings.thick, canvas };
+        let mut scene = Scene { view, screen, step: self.step, edged: self.edged, thick: settings.thick, words, canvas };
         let shapes = scene.replay(spots, &player.replay, player.at);
         self.edged = scene.edged;
         // A press the end of the replay came during does nothing more.

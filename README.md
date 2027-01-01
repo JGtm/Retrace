@@ -51,7 +51,8 @@ The words on the map are in French when the game is in French, and in English in
 
 ## Requirements
 
-- GTA VI 1.0.2.1 with VODKA 0.8 or 0.9 (0.9 needs Retrace 0.10.2 or later). On any other version of the game, nothing is drawn.
+- GTA VI 1.0.2.1 with Tequila (played with 1.1.0, native engine) or VODKA 0.8 or 0.9 (0.9 needs Retrace 0.10.2 or later). On
+  any other version of the game, nothing is drawn.
 - ViceHook 0.9.0 for the recorder, and VISE 0.9.5 or later for the map.
 - An Xbox controller or a compatible one, or a keyboard. A PlayStation controller must show up as an Xbox one (Steam, DS4Windows).
 
@@ -59,8 +60,8 @@ The words on the map are in French when the game is in French, and in English in
 
 Download the zip from the [releases](https://github.com/JGtm/Retrace/releases). With the game closed:
 
-1. Copy the zip's `mods` and `plugins` folders next to `vodka.exe`. They add `mods\Retrace.asi` and `plugins\RetraceMap.asi`.
-   Both are needed. Using VISE without a separate ViceHook? Put `Retrace.asi` in `plugins` too, not in `mods`.
+1. Copy the zip's `mods` and `plugins` folders next to `tequila.exe` or `vodka.exe`. They add `mods\Retrace.asi` and
+   `plugins\RetraceMap.asi`. Both are needed. Using VISE without a separate ViceHook? Put `Retrace.asi` in `plugins` too, not in `mods`.
 2. In `vise.ini`, add `overlay_init_delay_ms = 0`. Without it, the words on the map are not in the game's font. If the game
    hangs when it starts, remove that line.
 
@@ -132,6 +133,8 @@ French: the mod was first called Trajet. If there is a `ReglagesMods.ini` in bot
 - A jump of less than 15 m on foot, or 50 m in a vehicle, is joined by a straight line.
 - What was recorded before Retrace 0.12.0 does not say which vehicle it was. It shows as a car, a motorcycle, a boat or a plane.
 - Points recorded before version 0.5.0 of the recorder do not say who was played. They are drawn in blue.
+- The line stops at the edge of the game's buttons on the map. Their size was measured in French and in English: in another
+  language, it may stop a little too early or too late.
 - `trajet_carte = 1` puts pink dots on the map. It is an old experiment, off by default.
 
 ## How it works

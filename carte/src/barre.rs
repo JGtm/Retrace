@@ -40,6 +40,8 @@ const LAST: f32 = 43.0;
 const LINE: f32 = 52.0;
 /// The lines of the game, under ours.
 const GAME_LINES: f32 = 5.0;
+/// Around the words of the game.
+const CLEAR: f32 = 8.0;
 const WIDTH: f32 = 480.0;
 /// The middle of the slider, from the bottom: level with the game's last hint.
 const SLIDER: f32 = LAST;
@@ -153,6 +155,9 @@ pub struct Words {
     speed: &'static str,
     /// In a number.
     point: &'static str,
+    /// Where the game's own hints on its map start, from the right of the
+    /// screen, the last one first: measured on pictures of the game.
+    game: [f32; GAME_LINES as usize],
 }
 
 pub const ENGLISH: Words = Words {
@@ -164,6 +169,7 @@ pub const ENGLISH: Words = Words {
     faster: "SPEED UP",
     speed: "SPEED",
     point: ".",
+    game: [121.0, 246.0, 205.0, 156.0, 178.0],
 };
 
 pub const FRENCH: Words = Words {
@@ -175,6 +181,7 @@ pub const FRENCH: Words = Words {
     faster: "ACCÉLÉRER",
     speed: "VITESSE",
     point: ",",
+    game: [160.0, 333.0, 281.0, 148.0, 191.0],
 };
 
 struct Pen<'a> {
@@ -317,6 +324,17 @@ fn pen(canvas: &mut dyn Canvas, screen: [f32; 2]) -> Pen<'_> {
 /// Pixels for one unit of the sizes above. As the game's own: no bigger on a screen that is only higher.
 pub fn unit(screen: [f32; 2]) -> f32 {
     (screen[0] / 1920.0).min(screen[1] / 1080.0)
+}
+
+/// The places of the game's own hints at the bottom right, from the last one up:
+/// left, top, right, bottom, in pixels. They touch: nothing shows between two lines.
+pub fn hints_of_the_game(screen: [f32; 2], words: &Words) -> [[f32; 4]; GAME_LINES as usize] {
+    let u = unit(screen);
+    std::array::from_fn(|i| {
+        let y = screen[1] - (LAST + LINE * i as f32) * u;
+        let bottom = if i == 0 { screen[1] } else { y + LINE / 2.0 * u };
+        [screen[0] - (words.game[i] + CLEAR) * u, y - LINE / 2.0 * u, screen[0], bottom]
+    })
 }
 
 /// What the button does while the track is hidden. `held` is how far it is.

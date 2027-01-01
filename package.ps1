@@ -19,5 +19,8 @@ Copy-Item 'target\release\RetraceMap.dll' "$dir\plugins\RetraceMap.asi"
 Copy-Item 'menu\ReglagesMods-retrace.en.ini' "$dir\optional\ReglagesMods.ini"
 Copy-Item 'menu\NativeSettings-retrace.en.xml', 'menu\NativeSettings-retrace.xml' "$dir\optional"
 Copy-Item 'README.md', 'LICENSE', 'LICENCES-TIERCES.md' $dir
-Compress-Archive -Path "$dir\*" -DestinationPath "release\$name.zip" -Force
+# Not Compress-Archive: it writes paths with "\", which some tools do not unpack into folders.
+if (Test-Path "release\$name.zip") { Remove-Item -Force "release\$name.zip" }
+& "$env:SystemRoot\System32\tar.exe" -a -c -f "release\$name.zip" -C $dir mods plugins optional README.md LICENSE LICENCES-TIERCES.md
+if ($LASTEXITCODE) { throw 'Zip failed' }
 Get-FileHash "release\$name.zip" -Algorithm SHA256 | Select-Object Hash, Path | Format-List

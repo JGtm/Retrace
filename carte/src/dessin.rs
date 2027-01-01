@@ -1,6 +1,6 @@
 //! What is drawn on the map: the line, the figure, the effects. The bar is in `barre`.
 
-use crate::barre::{self, Atlas};
+use crate::barre::{self, Atlas, Words};
 use crate::cadrage::{Clip, NEAR, View};
 use crate::lecture::{Replay, Spot, Step, leaving};
 use crate::track::Who;
@@ -100,7 +100,8 @@ const MARGIN: f32 = 40.0;
 
 /// The game's own panels on its map: the bar of the tabs, all along the top, and
 /// the column of icons on the left. Left, top, right, bottom, in the units of
-/// `barre`, measured on pictures of the game. The line goes under them.
+/// `barre`, measured on pictures of the game. The line goes under them, and
+/// under the game's hints at the bottom right (`barre::hints_of_the_game`).
 const TABS: f32 = 92.3;
 const ICONS: [f32; 4] = [19.5, 110.0, 94.0, 622.0];
 /// The figure needs this much room under the tabs, and this much beside the icons.
@@ -117,6 +118,8 @@ pub struct Scene<'a> {
     pub edged: bool,
     /// Times the usual width of the line. Its edge and the figure keep their size.
     pub thick: f32,
+    /// Those of the game's language: its hints are as wide as its words.
+    pub words: &'a Words,
     pub canvas: &'a mut dyn Canvas,
 }
 
@@ -305,10 +308,18 @@ impl Scene<'_> {
         Split { done, to_go, whos }
     }
 
-    /// The game's panels, in pixels.
+    /// The game's panels, in pixels: the tabs, the icons.
     fn panels_of_the_game(&self) -> [[f32; 4]; 2] {
         let u = barre::unit(self.screen);
         [[-MARGIN * 2.0, -MARGIN * 2.0, self.screen[0] + MARGIN * 2.0, TABS * u], ICONS.map(|v| v * u)]
+    }
+
+    /// The game's hints, in pixels. Those at the edge of the screen go on past it.
+    fn hints_of_the_game(&self) -> impl Iterator<Item = [f32; 4]> + use<> {
+        let [_, high] = self.screen;
+        barre::hints_of_the_game(self.screen, self.words).into_iter().map(move |[left, top, right, bottom]| {
+            [left, top, right + MARGIN * 2.0, if bottom >= high { bottom + MARGIN * 2.0 } else { bottom }]
+        })
     }
 
     /// The line without what is under the game's panels: it ends, rounded, at
@@ -316,7 +327,7 @@ impl Scene<'_> {
     fn uncovered(&self, strokes: &[Stroke]) -> Vec<(Stroke, usize)> {
         let half = (LINE * self.thick / 2.0 + EDGE_WIDTH) * self.unit();
         let mut pieces: Vec<(Stroke, usize)> = strokes.iter().copied().zip(0..).collect();
-        for [left, top, right, bottom] in self.panels_of_the_game() {
+        for [left, top, right, bottom] in self.panels_of_the_game().into_iter().chain(self.hints_of_the_game()) {
             let (low, high) = ([left - half, top - half], [right + half, bottom + half]);
             pieces = pieces
                 .into_iter()
@@ -423,9 +434,11 @@ impl Scene<'_> {
     /// The figure shows at `p`: on the screen, and clear of the game's panels.
     fn inside(&self, p: [f32; 2]) -> bool {
         let u = self.unit();
-        let [tabs, [left, top, right, bottom]] = self.panels_of_the_game();
-        let by_the_icons = (left - SIDE * u..right + SIDE * u).contains(&p[0]) && (top..bottom + HEAD * u).contains(&p[1]);
-        (0.0..=self.screen[0]).contains(&p[0]) && (tabs[3] + HEAD * u..=self.screen[1]).contains(&p[1]) && !by_the_icons
+        let [tabs, icons] = self.panels_of_the_game();
+        let covered = std::iter::once(icons).chain(self.hints_of_the_game()).any(|[left, top, right, bottom]| {
+            (left - SIDE * u..right + SIDE * u).contains(&p[0]) && (top..bottom + HEAD * u).contains(&p[1])
+        });
+        (0.0..=self.screen[0]).contains(&p[0]) && (tabs[3] + HEAD * u..=self.screen[1]).contains(&p[1]) && !covered
     }
 
     /// First the figure vanishes where it was, then it comes back where it
@@ -616,7 +629,13 @@ impl Scene<'_> {
         let across = half[0] - if d[0] < 0.0 { icons[2] + SIDE * u } else { edge };
         let along = half[1] - if d[1] < 0.0 { tabs[3] + HEAD * u } else { edge };
         let k = (across / d[0].abs().max(1.0)).min(along / d[1].abs().max(1.0)).min(1.0);
-        let at = [half[0] + d[0] * k, half[1] + d[1] * k];
+        let mut at = [half[0] + d[0] * k, half[1] + d[1] * k];
+        let side = SIDE * u;
+        for [left, top, right, bottom] in self.hints_of_the_game() {
+            if let Some((from, _)) = between(half, at, [left - side, top - side], [right + side, bottom + side]) {
+                at = part(half, at, from);
+            }
+        }
         self.canvas.disc(at, 9.0 * u, BLACK);
         self.canvas.disc(at, 6.5 * u, colour);
     }
@@ -693,7 +712,7 @@ pub mod tests {
     /// One pixel per metre, (0, 0) in the middle of the screen.
     fn draw(f: impl FnOnce(&mut Scene)) -> Sheet {
         let mut sheet = Sheet::default();
-        f(&mut Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, thick: 1.0, canvas: &mut sheet });
+        f(&mut Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, thick: 1.0, words: &barre::ENGLISH, canvas: &mut sheet });
         sheet
     }
 
@@ -711,7 +730,7 @@ pub mod tests {
         let r = Replay::new(&s, Some(1.0));
         let widths = |thick: f32| {
             let mut sheet = Sheet::default();
-            Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, thick, canvas: &mut sheet }.replay(&s, &r, 5.0);
+            Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, thick, words: &barre::ENGLISH, canvas: &mut sheet }.replay(&s, &r, 5.0);
             sheet.widths
         };
         // In this order: the way done, the edge of the rest, the rest, the figure.
@@ -747,7 +766,7 @@ pub mod tests {
         let mut drawn = Vec::new();
         for _ in 0..12 {
             let mut sheet = Sheet::default();
-            drawn.push(Scene { view: flat(0.0), screen: SCREEN, step, edged: true, thick: 1.0, canvas: &mut sheet }.whole(&s));
+            drawn.push(Scene { view: flat(0.0), screen: SCREEN, step, edged: true, thick: 1.0, words: &barre::ENGLISH, canvas: &mut sheet }.whole(&s));
             step = next_step(step, drawn[drawn.len() - 1]);
         }
         assert!(drawn[0] > 190_000 && drawn[11] <= 40_000, "{drawn:?}");
@@ -783,7 +802,7 @@ pub mod tests {
         for t in [None, Some(5.0), Some(15.0), Some(35.0), Some(39.9)] {
             for thick in [0.5, 1.0, 2.0] {
                 let mut sheet = Sheet::default();
-                let mut scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, thick, canvas: &mut sheet };
+                let mut scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, thick, words: &barre::ENGLISH, canvas: &mut sheet };
                 match t {
                     None => scene.whole(&s),
                     Some(t) => scene.replay(&s, &r, t),
@@ -822,12 +841,58 @@ pub mod tests {
     }
 
     #[test]
+    fn the_line_never_covers_the_hints_of_the_game_and_goes_right_up_to_them() {
+        // Along each of the five lines, then slantwise through all of them.
+        for words in [&barre::ENGLISH, &barre::FRENCH] {
+            let hints = barre::hints_of_the_game(SCREEN, words);
+            for [left, top, _, bottom] in hints {
+                let y = SCREEN[1] / 2.0 - (top + bottom) / 2.0;
+                let s = [at(0.0, y, 0, BREAK), at(959.0, y, 10_000, 0), at(400.0, -599.0, 20_000, 0), at(950.0, -200.0, 30_000, 0)];
+                let r = Replay::new(&s, Some(1.0));
+                for t in [None, Some(5.0), Some(15.0), Some(29.9)] {
+                    let mut sheet = Sheet::default();
+                    let mut scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, thick: 1.0, words, canvas: &mut sheet };
+                    match t {
+                        None => scene.whole(&s),
+                        Some(t) => scene.replay(&s, &r, t),
+                    };
+                    for &(a, b, colour) in sheet.lines.iter().filter(|l| [BLUE, EDGE, faded(Who::Unknown)].contains(&l.2)) {
+                        for k in 0..=1000 {
+                            let [x, y] = part(a, b, k as f32 / 1000.0);
+                            let over = hints.iter().any(|h| x > h[0] - HALF + 0.02 && y > h[1] - HALF + 0.02 && y < h[3] + HALF - 0.02);
+                            assert!(!over, "{colour:?} over the hints at {x}, {y}");
+                        }
+                    }
+                    if t.is_none() {
+                        let level = SCREEN[1] / 2.0 - y;
+                        let end = sheet.of(BLUE).iter().filter(|l| (l.0[1] - level).abs() < 0.02 && (l.1[1] - level).abs() < 0.02).map(|l| l.1[0]).fold(0.0, f32::max);
+                        assert!(end <= left - HALF + 0.02 && end > left - 110.0, "{end} for {left}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_figure_under_the_hints_of_the_game_shows_as_a_dot_beside_them() {
+        for (x, y) in [(900.0, -555.0), (800.0, -500.0), (900.0, -360.0), (5000.0, -3000.0)] {
+            let s = [at(x - 5.0, y, 0, BREAK), at(x + 5.0, y, 10_000, 0)];
+            let r = Replay::new(&s, Some(1.0));
+            let sheet = draw(|scene| { scene.replay(&s, &r, 5.0); });
+            assert_eq!(sheet.discs.len(), 2, "{:?}", sheet.discs);
+            let [x, y] = sheet.discs[0].0;
+            let over = barre::hints_of_the_game(SCREEN, &barre::ENGLISH).iter().any(|h| x + 10.0 > h[0] && y + 10.0 > h[1] && y - 10.0 < h[3]);
+            assert!(!over && x < SCREEN[0] && y < SCREEN[1], "{x}, {y}");
+        }
+    }
+
+    #[test]
     fn a_line_going_behind_the_camera_is_cut_there() {
         let mut view = flat(0.0);
         view.m[3] = -0.01; // the camera's plane is 100 m to the right
         let mut sheet = Sheet::default();
         let s = [spot(0.0, 0, BREAK), spot(200.0, 1, 0), spot(300.0, 2, 0)];
-        Scene { view, screen: SCREEN, step: STEP, edged: true, thick: 1.0, canvas: &mut sheet }.whole(&s);
+        Scene { view, screen: SCREEN, step: STEP, edged: true, thick: 1.0, words: &barre::ENGLISH, canvas: &mut sheet }.whole(&s);
         assert_eq!(sheet.of(BLUE).len(), 1);
         assert!(sheet.lines.iter().all(|l| l.0.iter().chain(&l.1).all(|v| v.is_finite() && v.abs() < 3000.0)));
     }
@@ -870,7 +935,7 @@ pub mod tests {
         let r = Replay::new(&s, Some(1.0));
         for step in [STEP, STEP_MAX] {
             let mut sheet = Sheet::default();
-            let scene = Scene { view: flat(0.0), screen: SCREEN, step, edged: true, thick: 1.0, canvas: &mut sheet };
+            let scene = Scene { view: flat(0.0), screen: SCREEN, step, edged: true, thick: 1.0, words: &barre::ENGLISH, canvas: &mut sheet };
             let whole = scene.strokes(&s).0;
             for i in 1..200 {
                 let Step::Move { from, at, .. } = r.at(&s, i as f64 * 1.93) else { panic!("not moving") };
@@ -893,7 +958,7 @@ pub mod tests {
         // One long straight road, wider than the screen.
         let s = [spot(-1500.0, 0, BREAK), spot(1500.0, 30_000, 0)];
         let mut sheet = Sheet::default();
-        let scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, thick: 1.0, canvas: &mut sheet };
+        let scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, thick: 1.0, words: &barre::ENGLISH, canvas: &mut sheet };
         for (x, sizes) in [(-1400.0, (0, 1)), (0.0, (1, 1)), (1400.0, (1, 0))] {
             let here = scene.view.clip([x, 0.0, 0.0], SCREEN).pixel();
             let Split { done, to_go, .. } = scene.split(&s, 0, here);
@@ -905,7 +970,7 @@ pub mod tests {
     fn at_a_jump_the_line_is_cut_between_the_two_places() {
         let s = [spot(0.0, 0, BREAK), spot(100.0, 1, 0), spot(300.0, 2, BREAK), spot(400.0, 3, 0)];
         let mut sheet = Sheet::default();
-        let scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, thick: 1.0, canvas: &mut sheet };
+        let scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, thick: 1.0, words: &barre::ENGLISH, canvas: &mut sheet };
         let Split { done, to_go, .. } = scene.split(&s, 1, None);
         assert_eq!((done.len(), to_go.len(), to_go[0].0), (1, 1, [1260.0, 600.0]));
     }
@@ -914,7 +979,7 @@ pub mod tests {
     fn only_a_sharp_turn_is_rounded() {
         let at = |x: f32, y: f32| Spot { at: [x, y, 0.0], ..spot(0.0, 0, 0) };
         let mut sheet = Sheet::default();
-        let scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, thick: 1.0, canvas: &mut sheet };
+        let scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, thick: 1.0, words: &barre::ENGLISH, canvas: &mut sheet };
         let count = |points: [Spot; 3]| dots(&scene.strokes(&points).0).len();
         assert_eq!(count([at(0.0, 0.0), at(100.0, 0.0), at(200.0, 10.0)]), 2);
         assert_eq!(count([at(0.0, 0.0), at(100.0, 0.0), at(100.0, 100.0)]), 3);
@@ -927,7 +992,7 @@ pub mod tests {
             (0..n).map(|i| Spot { at: [(i % 2) as f32 * 50.0, 0.0, 0.0], t: i, mode: Mode::Car, flags: 0, who: Who::Unknown, vehicle: Default::default(), east: true }).collect()
         };
         let mut sheet = Sheet::default();
-        let mut scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, thick: 1.0, canvas: &mut sheet };
+        let mut scene = Scene { view: flat(0.0), screen: SCREEN, step: STEP, edged: true, thick: 1.0, words: &barre::ENGLISH, canvas: &mut sheet };
         // Two shapes per point here: a segment and the dot of the turn.
         let edges: Vec<bool> = [4_000, 4_900, 5_100, 4_900, 4_000, 3_700, 4_900]
             .into_iter()
